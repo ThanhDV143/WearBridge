@@ -54,8 +54,6 @@ class AmsClient(
         private const val TAG = "AmsClient"
         private const val WRITE_ATTEMPTS = 8
         private const val WRITE_TIMEOUT_MS = 3_000L
-        private val REMOTE_COMMAND = AmsConstants.REMOTE_COMMAND_UUID.toString().uppercase()
-        private val ENTITY_UPDATE = AmsConstants.ENTITY_UPDATE_UUID.toString().uppercase()
     }
 
     /** null while AMS is unavailable (disconnected, or the service is missing). */
@@ -65,8 +63,8 @@ class AmsClient(
     private var remoteCommandChar: BluetoothGattCharacteristic? = null
     private var entityUpdateChar: BluetoothGattCharacteristic? = null
 
-    // Only one GATT operation may be outstanding, and the ANCS code writes without a
-    // queue, so AMS writes are serialized here and retried while the stack is busy.
+    // Only one GATT operation may be outstanding. Serialize AMS writes and back off
+    // when another operation on the shared link is busy.
     private val writeMutex = Mutex()
     private val writeResults = Channel<Int>(Channel.CONFLATED)
 
@@ -90,7 +88,7 @@ class AmsClient(
     /** Called by the owner once the Entity Update CCCD write has succeeded. */
     fun onEntityUpdateSubscribed() {
         val char = entityUpdateChar ?: return
-        _state.value = AmsState()
+        if (_state.value == null) _state.value = AmsState()
         scope.launch {
             val track = byteArrayOf(
                 AmsConstants.ENTITY_TRACK.toByte(),
@@ -112,12 +110,11 @@ class AmsClient(
     }
 
     /** @return true if the characteristic belongs to AMS and was handled. */
-    fun onCharacteristicChanged(uuid: String, data: ByteArray): Boolean {
+    fun onCharacteristicChanged(uuid: UUID, data: ByteArray): Boolean {
         when (uuid) {
-            ENTITY_UPDATE -> handleEntityUpdate(data)
-            REMOTE_COMMAND -> {
-                val commands = data.map { it.toInt() and 0xFF }.toSet()
-                Log.d(TAG, "Supported commands: $commands")
+            AmsConstants.ENTITY_UPDATE_UUID -> handleEntityUpdate(data)
+            AmsConstants.REMOTE_COMMAND_UUID -> {
+                val commands = data.mapTo(mutableSetOf()) { it.toInt() and 0xFF }
                 _state.update { (it ?: AmsState()).copy(supportedCommands = commands) }
             }
             else -> return false
@@ -125,8 +122,8 @@ class AmsClient(
         return true
     }
 
-    fun onCharacteristicWritten(uuid: UUID, status: Int) {
-        if (uuid == AmsConstants.REMOTE_COMMAND_UUID || uuid == AmsConstants.ENTITY_UPDATE_UUID) {
+    fun onCharacteristicWritten(characteristic: BluetoothGattCharacteristic, status: Int) {
+        if (characteristic === remoteCommandChar || characteristic === entityUpdateChar) {
             writeResults.trySend(status)
         }
     }
@@ -146,6 +143,7 @@ class AmsClient(
     fun reset() {
         remoteCommandChar = null
         entityUpdateChar = null
+        writeResults.trySend(BluetoothGatt.GATT_FAILURE)
         _state.value = null
     }
 
@@ -154,8 +152,6 @@ class AmsClient(
         val entity = data[0].toInt() and 0xFF
         val attribute = data[1].toInt() and 0xFF
         val value = String(data, 3, data.size - 3, Charsets.UTF_8)
-        Log.d(TAG, "Entity update: entity=$entity attr=$attribute flags=${data[2]} value=\"$value\"")
-
         val now = SystemClock.elapsedRealtime()
         _state.update { current -> (current ?: AmsState()).withEntityUpdate(entity, attribute, value, now) }
     }
@@ -163,6 +159,7 @@ class AmsClient(
     private suspend fun write(characteristic: BluetoothGattCharacteristic, value: ByteArray): Boolean =
         writeMutex.withLock {
             repeat(WRITE_ATTEMPTS) { attempt ->
+                if (characteristic !== remoteCommandChar && characteristic !== entityUpdateChar) return@withLock false
                 val gatt = gattProvider() ?: return@withLock false
                 writeResults.tryReceive() // drop a stale result from a timed-out write
                 val rc = gatt.writeCharacteristic(
@@ -175,8 +172,8 @@ class AmsClient(
                     }
                     return@withLock status == BluetoothGatt.GATT_SUCCESS
                 }
-                // Stack busy with another GATT operation (e.g. an ANCS request) — back off
-                delay(150L * (attempt + 1))
+                if (rc != BluetoothStatusCodes.ERROR_GATT_WRITE_REQUEST_BUSY) return@withLock false
+                if (attempt < WRITE_ATTEMPTS - 1) delay(150L * (attempt + 1))
             }
             Log.w(TAG, "Write to ${characteristic.uuid} gave up after $WRITE_ATTEMPTS attempts")
             false

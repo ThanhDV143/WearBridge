@@ -28,7 +28,8 @@ class PeripheralManager: NSObject, ObservableObject {
     private var statusCharacteristic: CBMutableCharacteristic?
     private var callStateCharacteristic: CBMutableCharacteristic?
     private var serviceAdded = false
-    private var scanTimer: Timer?
+    private var watchRefreshActive = false
+    private var watchRefreshTimer: Timer?
 
     /// Monitors phone call state via CallKit for live call status sync
     let callStateObserver = CallStateObserver()
@@ -102,62 +103,41 @@ class PeripheralManager: NSObject, ObservableObject {
 
     /// Query the system for BLE peripherals currently connected that look like watches.
     /// Merges with persisted watches so offline ones still appear in the list.
-    func refreshConnectedWatches() {
+    private func refreshConnectedWatches() {
         guard centralManager.state == .poweredOn else { return }
 
-        var found: [UUID: CBPeripheral] = [:]
-
-        // Retrieve peripherals connected to the system with known services
-        for serviceUUID in Self.probeServiceUUIDs {
-            let peripherals = centralManager.retrieveConnectedPeripherals(withServices: [serviceUUID])
-            for peripheral in peripherals {
-                found[peripheral.identifier] = peripheral
-            }
-        }
-
-        // Filter to likely watches by name
-        var connectedWatchIds = Set<String>()
-        var result: [DiscoveredWatch] = []
-
-        for peripheral in found.values {
+        let peripherals = centralManager.retrieveConnectedPeripherals(withServices: Self.probeServiceUUIDs)
+        let previous = loadPersistedWatches()
+        var savedWatches = previous
+        var connected: [String: CBPeripheral] = [:]
+        for peripheral in peripherals {
             guard let name = peripheral.name, !name.isEmpty else { continue }
+            let id = peripheral.identifier.uuidString
+            let index = savedWatches.firstIndex { $0.id == id }
             let lower = name.lowercased()
-            let isWatch = Self.watchNamePatterns.contains { lower.contains($0) }
-            let savedWatches = loadPersistedWatches()
-            let wasPreviouslySeen = savedWatches.contains { $0.id == peripheral.identifier.uuidString }
-
-            guard isWatch || wasPreviouslySeen else { continue }
-
-            // Persist this watch
-            savePersistedWatch(PersistedWatch(id: peripheral.identifier.uuidString, name: name))
-            connectedWatchIds.insert(peripheral.identifier.uuidString)
-
-            result.append(DiscoveredWatch(
-                id: peripheral.identifier,
-                name: name,
-                isConnected: true,
-                peripheral: peripheral
-            ))
-        }
-
-        // Add offline (persisted but not currently connected) watches
-        for saved in loadPersistedWatches() {
-            if !connectedWatchIds.contains(saved.id), let uuid = UUID(uuidString: saved.id) {
-                result.append(DiscoveredWatch(
-                    id: uuid,
-                    name: saved.name,
-                    isConnected: false,
-                    peripheral: nil
-                ))
+            guard index != nil || Self.watchNamePatterns.contains(where: { lower.contains($0) }) else { continue }
+            connected[id] = peripheral
+            let watch = PersistedWatch(id: id, name: name)
+            if let index {
+                if savedWatches[index] != watch {
+                    savedWatches[index] = watch
+                }
+            } else {
+                savedWatches.append(watch)
             }
         }
-
-        DispatchQueue.main.async {
-            // Connected watches first, then offline
-            self.discoveredWatches = result.sorted { $0.isConnected && !$1.isConnected }
-            let connected = result.filter { $0.isConnected }.count
-            self.logger.info("Watches: \(connected) connected, \(result.count - connected) offline")
+        if savedWatches != previous, let data = try? JSONEncoder().encode(savedWatches) {
+            UserDefaults.standard.set(data, forKey: Self.persistedWatchesKey)
         }
+
+        let result = savedWatches.compactMap { saved -> DiscoveredWatch? in
+            guard let id = UUID(uuidString: saved.id) else { return nil }
+            let peripheral = connected[saved.id]
+            return DiscoveredWatch(id: id, name: saved.name, isConnected: peripheral != nil, peripheral: peripheral)
+        }.sorted { $0.isConnected && !$1.isConnected }
+        guard result != discoveredWatches else { return }
+        discoveredWatches = result
+        logger.info("Watches: \(connected.count) connected, \(result.count - connected.count) offline")
     }
 
     // MARK: - Watch Persistence
@@ -172,30 +152,24 @@ class PeripheralManager: NSObject, ObservableObject {
         return watches
     }
 
-    private func savePersistedWatch(_ watch: PersistedWatch) {
-        var watches = loadPersistedWatches()
-        if let index = watches.firstIndex(where: { $0.id == watch.id }) {
-            watches[index] = watch
-        } else {
-            watches.append(watch)
-        }
-        if let data = try? JSONEncoder().encode(watches) {
-            UserDefaults.standard.set(data, forKey: Self.persistedWatchesKey)
-        }
+    func setWatchRefreshActive(_ active: Bool) {
+        watchRefreshActive = active
+        updateWatchRefreshTimer()
     }
 
-    /// Start periodic scanning for connected watches
-    func startWatchRefresh() {
+    private func updateWatchRefreshTimer() {
+        guard watchRefreshActive, centralManager.state == .poweredOn else {
+            watchRefreshTimer?.invalidate()
+            watchRefreshTimer = nil
+            return
+        }
+        guard watchRefreshTimer == nil else { return }
         refreshConnectedWatches()
-        scanTimer?.invalidate()
-        scanTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
             self?.refreshConnectedWatches()
         }
-    }
-
-    func stopWatchRefresh() {
-        scanTimer?.invalidate()
-        scanTimer = nil
+        timer.tolerance = 1
+        watchRefreshTimer = timer
     }
 
     // MARK: - Advertising
@@ -276,7 +250,6 @@ extension PeripheralManager: CBPeripheralManagerDelegate {
             }
         case .poweredOff:
             isAdvertising = false
-            discoveredWatches = []
         default:
             break
         }
@@ -316,7 +289,7 @@ extension PeripheralManager: CBPeripheralManagerDelegate {
             if request.characteristic.uuid == BLEConstants.quickReplyCharacteristicUUID,
                let data = request.value,
                let payload = String(data: data, encoding: .utf8) {
-                logger.info("Quick reply received: \(payload)")
+                logger.info("Quick reply received")
                 handleQuickReply(payload)
             }
             peripheral.respond(to: request, withResult: .success)
@@ -345,20 +318,15 @@ extension PeripheralManager: CBCentralManagerDelegate {
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         logger.info("Central Bluetooth state: \(central.state.rawValue)")
-
-        if central.state == .poweredOn {
-            startWatchRefresh()
-        } else {
-            stopWatchRefresh()
-            DispatchQueue.main.async {
-                self.discoveredWatches = []
-            }
+        updateWatchRefreshTimer()
+        if central.state != .poweredOn, !discoveredWatches.isEmpty {
+            discoveredWatches = []
         }
     }
 }
 
 // MARK: - DiscoveredWatch Model
-struct DiscoveredWatch: Identifiable {
+struct DiscoveredWatch: Identifiable, Equatable {
     let id: UUID
     let name: String
     let isConnected: Bool
@@ -366,7 +334,7 @@ struct DiscoveredWatch: Identifiable {
 }
 
 // MARK: - Persisted Watch (for offline display)
-struct PersistedWatch: Codable {
+struct PersistedWatch: Codable, Equatable {
     let id: String // UUID string
     let name: String
 }

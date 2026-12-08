@@ -25,6 +25,16 @@ struct SettingsView: View {
                         }
                     }
 
+                    #if WEARBRIDGE_ACCESSORY && canImport(AccessoryNotifications)
+                    if #available(iOS 26.5, *) {
+                        NavigationLink {
+                            AppReplySetupView()
+                        } label: {
+                            Label("App replies on watch", systemImage: "bubble.left.and.bubble.right")
+                        }
+                    }
+                    #endif
+
                     Toggle(isOn: $liveCallStatusEnabled) {
                         Label {
                             VStack(alignment: .leading, spacing: 2) {

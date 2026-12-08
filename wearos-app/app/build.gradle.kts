@@ -19,6 +19,7 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -36,6 +37,7 @@ android {
     }
 
     buildFeatures {
+        buildConfig = true
         compose = true
     }
 
@@ -47,7 +49,6 @@ android {
 
 dependencies {
     // Wear OS
-    implementation("com.google.android.gms:play-services-wearable:18.2.0")
     // Ongoing activity chip on the watch face for a call in progress
     implementation("androidx.wear:wear-ongoing:1.0.0")
 
@@ -63,9 +64,6 @@ dependencies {
 
     // Activity + Lifecycle
     implementation("androidx.activity:activity-compose:1.9.3")
-    // play-services-basement drags in fragment 1.1.0; registerForActivityResult needs >= 1.3.0
-    // (lintVitalRelease fails the release build otherwise)
-    implementation("androidx.fragment:fragment:1.8.5")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("androidx.lifecycle:lifecycle-service:2.8.7")
@@ -74,7 +72,6 @@ dependencies {
 
     // Coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.11.0")
 
     // Media3 session — exposes the iPhone's playback (AMS) to the watch's media controls
     implementation("androidx.media3:media3-session:1.5.1")

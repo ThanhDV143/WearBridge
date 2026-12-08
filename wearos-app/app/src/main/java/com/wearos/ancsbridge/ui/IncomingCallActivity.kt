@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateOf
@@ -32,6 +31,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.wear.compose.foundation.lazy.ScalingLazyColumn
 import androidx.wear.compose.foundation.lazy.items
 import androidx.wear.compose.material3.Button
@@ -43,6 +43,8 @@ import com.wearos.ancsbridge.R
 import com.wearos.ancsbridge.ancs.AncsService
 import com.wearos.ancsbridge.ancs.NotificationActionReceiver
 import com.wearos.ancsbridge.ble.AncsConstants
+import com.wearos.ancsbridge.phone.IPhoneInCallService
+import com.wearos.ancsbridge.phone.PhoneFeaturesActivity
 import com.wearos.ancsbridge.ui.theme.AncsBridgeTheme
 
 /**
@@ -56,6 +58,9 @@ class IncomingCallActivity : ComponentActivity() {
         const val EXTRA_CALLER_NAME = "caller_name"
         const val EXTRA_NOTIFICATION_UID = "notification_uid"
         const val EXTRA_APP_NAME = "app_name"
+        const val EXTRA_CAN_ANSWER = "can_answer"
+        const val EXTRA_CAN_DECLINE = "can_decline"
+        const val EXTRA_CAN_QUICK_REPLY = "can_quick_reply"
         const val ACTION_CALL_ENDED = "com.wearos.ancsbridge.CALL_ENDED"
         const val ACTION_CALL_ANSWERED = "com.wearos.ancsbridge.CALL_ANSWERED"
         const val ACTION_CALLER_NAME_UPDATED = "com.wearos.ancsbridge.CALLER_NAME_UPDATED"
@@ -78,6 +83,9 @@ class IncomingCallActivity : ComponentActivity() {
     private var showingReplies = mutableStateOf(false)
     private var callerNameState = mutableStateOf("Unknown Caller")
     private var appNameState = mutableStateOf("Phone")
+    private var canAnswer = mutableStateOf(false)
+    private var canDecline = mutableStateOf(false)
+    private var canQuickReply = mutableStateOf(false)
     /** true = call was answered on iPhone, show "Active on iPhone" UI */
     private var callAnsweredOnPhone = mutableStateOf(false)
     private val handler = android.os.Handler(android.os.Looper.getMainLooper())
@@ -93,10 +101,7 @@ class IncomingCallActivity : ComponentActivity() {
                     handler.postDelayed({ finish() }, ACTIVE_CALL_DISMISS_MS)
                 }
                 ACTION_CALLER_NAME_UPDATED -> {
-                    val name = intent.getStringExtra(EXTRA_CALLER_NAME)
-                    if (!name.isNullOrEmpty()) {
-                        callerNameState.value = name
-                    }
+                    if (notificationUid == intent.getLongExtra(EXTRA_NOTIFICATION_UID, -1)) updateCallDetails(intent)
                 }
             }
         }
@@ -116,9 +121,7 @@ class IncomingCallActivity : ComponentActivity() {
         // Keep screen on while call screen is showing
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        callerNameState.value = intent.getStringExtra(EXTRA_CALLER_NAME) ?: "Unknown Caller"
-        appNameState.value = intent.getStringExtra(EXTRA_APP_NAME) ?: "Phone"
-        notificationUid = intent.getLongExtra(EXTRA_NOTIFICATION_UID, -1)
+        updateCallDetails(intent)
 
         val filter = IntentFilter().apply {
             addAction(ACTION_CALL_ENDED)
@@ -136,13 +139,14 @@ class IncomingCallActivity : ComponentActivity() {
                 val callerName by callerNameState
                 val answeredOnPhone by callAnsweredOnPhone
                 val appName by appNameState
+                val iphoneCalls by IPhoneInCallService.iphoneCalls.collectAsStateWithLifecycle()
 
                 if (answeredOnPhone) {
                     CallActiveOnPhoneScreen(
                         callerName = callerName,
                         onDismiss = { finish() }
                     )
-                } else if (showReplies) {
+                } else if (showReplies && canQuickReply.value) {
                     QuickReplyScreen(
                         callerName = callerName,
                         replies = QUICK_REPLIES,
@@ -157,17 +161,12 @@ class IncomingCallActivity : ComponentActivity() {
                     IncomingCallScreen(
                         callerName = callerName,
                         appName = appName,
-                        onAnswer = {
-                            performAction(AncsConstants.ACTION_POSITIVE)
-                            finish()
-                        },
-                        onDecline = {
-                            performAction(AncsConstants.ACTION_NEGATIVE)
-                            finish()
-                        },
-                        onQuickReply = {
-                            showingReplies.value = true
-                        }
+                        onAnswer = if (canAnswer.value) ({ performAction(AncsConstants.ACTION_POSITIVE) }) else null,
+                        onDecline = if (canDecline.value) ({ performAction(AncsConstants.ACTION_NEGATIVE) }) else null,
+                        onQuickReply = if (canQuickReply.value) ({ showingReplies.value = true }) else null,
+                        onWatchPhone = if (iphoneCalls.isNotEmpty()) ({
+                            startActivity(PhoneFeaturesActivity.intent(this, PhoneFeaturesActivity.CALLS))
+                        }) else null
                     )
                 }
             }
@@ -181,10 +180,17 @@ class IncomingCallActivity : ComponentActivity() {
         handler.removeCallbacksAndMessages(null)
         callAnsweredOnPhone.value = false
         showingReplies.value = false
+        updateCallDetails(intent)
+        handler.postDelayed({ finish() }, AUTO_DISMISS_TIMEOUT_MS)
+    }
+
+    private fun updateCallDetails(intent: Intent) {
         callerNameState.value = intent.getStringExtra(EXTRA_CALLER_NAME) ?: "Unknown Caller"
         appNameState.value = intent.getStringExtra(EXTRA_APP_NAME) ?: "Phone"
         notificationUid = intent.getLongExtra(EXTRA_NOTIFICATION_UID, -1)
-        handler.postDelayed({ finish() }, AUTO_DISMISS_TIMEOUT_MS)
+        canAnswer.value = intent.getBooleanExtra(EXTRA_CAN_ANSWER, false)
+        canDecline.value = intent.getBooleanExtra(EXTRA_CAN_DECLINE, false)
+        canQuickReply.value = intent.getBooleanExtra(EXTRA_CAN_QUICK_REPLY, false)
     }
 
     override fun onDestroy() {
@@ -206,8 +212,6 @@ class IncomingCallActivity : ComponentActivity() {
     }
 
     private fun declineWithMessage(message: String) {
-        performAction(AncsConstants.ACTION_NEGATIVE)
-
         val intent = Intent(this, AncsService::class.java).apply {
             action = AncsService.ACTION_SEND_QUICK_REPLY
             putExtra(AncsService.EXTRA_QUICK_REPLY_TEXT, message)
@@ -215,8 +219,7 @@ class IncomingCallActivity : ComponentActivity() {
             putExtra("caller_name", callerNameState.value)
         }
         startService(intent)
-
-        finish()
+        showingReplies.value = false
     }
 }
 
@@ -224,9 +227,10 @@ class IncomingCallActivity : ComponentActivity() {
 fun IncomingCallScreen(
     callerName: String,
     appName: String,
-    onAnswer: () -> Unit,
-    onDecline: () -> Unit,
-    onQuickReply: () -> Unit
+    onAnswer: (() -> Unit)?,
+    onDecline: (() -> Unit)?,
+    onQuickReply: (() -> Unit)?,
+    onWatchPhone: (() -> Unit)?
 ) {
     Column(
         modifier = Modifier
@@ -265,12 +269,11 @@ fun IncomingCallScreen(
 
         // Answer / Quick Reply / Decline row
         Row(
-            horizontalArrangement = Arrangement.Center,
+            horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Decline button (red) — Lucide phone-off
-            Button(
+            if (onDecline != null) Button(
                 onClick = onDecline,
                 modifier = Modifier.size(48.dp),
                 shape = CircleShape,
@@ -286,10 +289,7 @@ fun IncomingCallScreen(
                 )
             }
 
-            Spacer(modifier = Modifier.width(12.dp))
-
-            // Quick reply button (blue) — Lucide message-circle
-            Button(
+            if (onQuickReply != null) Button(
                 onClick = onQuickReply,
                 modifier = Modifier.size(44.dp),
                 shape = CircleShape,
@@ -305,10 +305,7 @@ fun IncomingCallScreen(
                 )
             }
 
-            Spacer(modifier = Modifier.width(12.dp))
-
-            // Answer button (green) — Lucide phone
-            Button(
+            if (onAnswer != null) Button(
                 onClick = onAnswer,
                 modifier = Modifier.size(48.dp),
                 shape = CircleShape,
@@ -318,11 +315,14 @@ fun IncomingCallScreen(
             ) {
                 Icon(
                     painter = painterResource(id = R.drawable.ic_call_answer),
-                    contentDescription = "Answer",
+                    contentDescription = "Answer on iPhone",
                     modifier = Modifier.size(22.dp),
                     tint = Color.White
                 )
             }
+        }
+        if (onWatchPhone != null) {
+            Button(onClick = onWatchPhone) { Text("Bluetooth call") }
         }
     }
 }

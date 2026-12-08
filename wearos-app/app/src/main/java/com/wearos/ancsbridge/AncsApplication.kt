@@ -93,6 +93,15 @@ class AncsApplication : Application() {
             },
 
             NotificationChannel(
+                CHANNEL_SILENT,
+                "Silent iPhone notifications",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                setSound(null, null)
+                enableVibration(false)
+            },
+
+            NotificationChannel(
                 CHANNEL_OTHER,
                 "Other",
                 NotificationManager.IMPORTANCE_HIGH
@@ -116,6 +125,7 @@ class AncsApplication : Application() {
         const val CHANNEL_SCHEDULE = "ancs_schedule_$CHANNEL_VERSION"
         const val CHANNEL_OTHER = "ancs_other_$CHANNEL_VERSION"
         const val CHANNEL_MEDIA = "ancs_media_$CHANNEL_VERSION"
+        const val CHANNEL_SILENT = "ancs_silent_$CHANNEL_VERSION"
 
         fun channelForCategory(categoryId: Int): String = when (categoryId) {
             AncsConstants.CATEGORY_INCOMING_CALL -> CHANNEL_INCOMING_CALL

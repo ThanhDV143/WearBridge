@@ -6,6 +6,7 @@ import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothStatusCodes
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
@@ -14,9 +15,11 @@ import com.wearos.ancsbridge.ams.AmsClient
 import com.wearos.ancsbridge.ams.AmsConstants
 import com.wearos.ancsbridge.model.ConnectionState
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -25,7 +28,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import java.util.LinkedList
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Manages the BLE GATT connection to an iPhone and the ANCS subscription lifecycle.
@@ -40,7 +45,15 @@ class BleConnectionManager(private val context: Context) {
         private const val MAX_RECONNECT_DELAY_MS = 30_000L
         private const val INITIAL_RECONNECT_DELAY_MS = 3_000L
         private const val TARGET_MTU = 512
+        private const val DIRECT_CONNECTION_TIMEOUT_MS = 30_000L
+        private const val PAIRING_TIMEOUT_MS = 60_000L
+        private const val MTU_TIMEOUT_MS = 2_000L
+        private const val SERVICE_DISCOVERY_TIMEOUT_MS = 10_000L
+        private const val DESCRIPTOR_TIMEOUT_MS = 5_000L
+        private const val DESCRIPTOR_WRITE_ATTEMPTS = 5
+        private const val DESCRIPTOR_RETRY_DELAY_MS = 200L
         private const val MAX_SERVICE_DISCOVERY_RETRIES = 2
+        private const val CONTROL_POINT_TIMEOUT_MS = 3_000L
         private const val PREFS_NAME = "wearbridge"
         private const val KEY_PAIRED_IPHONE = "paired_iphone_address"
 
@@ -88,14 +101,25 @@ class BleConnectionManager(private val context: Context) {
         userDisconnected = false
     }
 
-    // CCCD write queue — must serialize descriptor writes
-    private val descriptorWriteQueue = LinkedList<Pair<BluetoothGattCharacteristic, BluetoothGattDescriptor>>()
-    private var isWritingDescriptor = false
+    private var linkConnected = false
+    private var directConnectTimeout: Job? = null
+    private var serviceDiscoveryJob: Job? = null
+    private var bondDiscoveryJob: Job? = null
+    private var optionalServicesJob: Job? = null
+    private var awaitingMtu: CompletableDeferred<Unit>? = null
+    private var awaitingServices: CompletableDeferred<Int>? = null
+
+    private val descriptorWriteQueue = ArrayDeque<BluetoothGattCharacteristic>()
+    private var descriptorWriteJob: Job? = null
+    private var pendingDescriptorWrite: Pair<BluetoothGattDescriptor, CompletableDeferred<Int>>? = null
 
     private var serviceDiscoveryRetries = 0
     private var notificationSourceChar: BluetoothGattCharacteristic? = null
     private var controlPointChar: BluetoothGattCharacteristic? = null
-    private var dataSourceChar: BluetoothGattCharacteristic? = null
+    private val controlPointLock = Mutex()
+    private var pendingControlPointWrite: CompletableDeferred<Boolean>? = null
+
+    enum class ControlPointWrite { ACKNOWLEDGED, NOT_QUEUED, FAILED }
 
     // Bond events come for every device the watch pairs with (earbuds...): only the iPhone's matter.
     private fun isTarget(device: BluetoothDevice) = device.address == targetDevice?.address
@@ -103,21 +127,12 @@ class BleConnectionManager(private val context: Context) {
     val bondStateReceiver = BondStateReceiver(
         onBonded = { device ->
             if (!isTarget(device)) return@BondStateReceiver
-            // When the iPhone starts the pairing (no-app pairing), ANCS is visible and gets
-            // subscribed before the bond completes, and iOS drops those subscriptions: no
-            // notifications arrive until the next connection. Forget them so the rediscovery
-            // below subscribes again on the bonded link.
-            if (notificationSourceChar != null || dataSourceChar != null) {
-                Log.i(TAG, "ANCS was subscribed before the bond completed: subscribing again")
-                notificationSourceChar = null
-                controlPointChar = null
-                dataSourceChar = null
-            }
-            Log.i(TAG, "Bond completed, re-discovering services")
-            // Small delay after bonding before service discovery
-            scope.launch {
+            val link = gatt ?: return@BondStateReceiver
+            bondDiscoveryJob?.cancel()
+            bondDiscoveryJob = scope.launch {
                 delay(1000)
-                gatt?.discoverServices()
+                serviceDiscoveryJob?.join()
+                if (link === gatt && linkConnected) rediscoverServices(link)
             }
         },
         onBondFailed = { device ->
@@ -129,91 +144,28 @@ class BleConnectionManager(private val context: Context) {
     )
 
     private val gattCallback = GattCallback(
+        isCurrent = { it === gatt },
         onConnected = { gatt ->
-            reconnectDelay = INITIAL_RECONNECT_DELAY_MS
-            val displayName = if (isTruncatedBleName(gatt.device.name ?: "")) "iPhone" else (gatt.device.name ?: "iPhone")
-            _connectionState.value = ConnectionState.Connecting(displayName)
+            directConnectTimeout?.cancel()
+            linkConnected = true
+            _connectionState.value = ConnectionState.Connecting(displayName(gatt.device.name))
 
             // Request higher MTU for less fragmentation
-            gatt.requestMtu(TARGET_MTU)
+            discoverServices(gatt, negotiateMtu = true)
         },
         onDisconnected = { gatt, status ->
             Log.i(TAG, "Disconnected, status=$status")
+            closeGatt(gatt, disconnectLink = false)
             _connectionState.value = ConnectionState.Disconnected()
-            clearCharacteristics()
-            gatt.close()
-            this.gatt = null
-
             if (autoReconnect && targetDevice != null) {
                 scheduleReconnect()
             }
         },
-        onServicesDiscoveredCallback = { gatt, status ->
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                Log.e(TAG, "Service discovery failed: $status")
-                _connectionState.value = ConnectionState.Error("Service discovery failed")
-                // Drop the link so the normal reconnect starts over, instead of
-                // leaving a live link with nothing subscribed.
-                gatt.disconnect()
-                return@GattCallback
-            }
-
-            val ancsService = gatt.getService(AncsConstants.ANCS_SERVICE_UUID)
-            if (ancsService == null) {
-                // ANCS not visible — likely not bonded yet
-                if (gatt.device.bondState != BluetoothDevice.BOND_BONDED) {
-                    Log.i(TAG, "ANCS not found, initiating bonding")
-                    val bondDisplayName = if (isTruncatedBleName(gatt.device.name ?: "")) "iPhone" else (gatt.device.name ?: "iPhone")
-                    _connectionState.value = ConnectionState.Bonding(bondDisplayName)
-                    gatt.device.createBond()
-                } else {
-                    // Bonded but ANCS still not visible — retry once, then give up
-                    // (this device may not be an iPhone)
-                    serviceDiscoveryRetries++
-                    if (serviceDiscoveryRetries <= MAX_SERVICE_DISCOVERY_RETRIES) {
-                        Log.w(TAG, "Bonded but ANCS not found, retry $serviceDiscoveryRetries/$MAX_SERVICE_DISCOVERY_RETRIES")
-                        scope.launch {
-                            gatt.disconnect()
-                            delay(2000)
-                            connect(gatt.device, autoReconnect = false)
-                        }
-                    } else {
-                        Log.e(TAG, "ANCS not found after $MAX_SERVICE_DISCOVERY_RETRIES retries — not an iPhone?")
-                        _connectionState.value = ConnectionState.Error("Not an iPhone (no ANCS)")
-                        scope.launch {
-                            gatt.disconnect()
-                            gatt.close()
-                            this@BleConnectionManager.gatt = null
-                        }
-                    }
-                }
-                return@GattCallback
-            }
-
-            // ANCS service found — get characteristics
-            Log.i(TAG, "ANCS service found!")
-            serviceDiscoveryRetries = 0
-
-            // If already subscribed (rediscovery for companion service), just read companion
-            if (notificationSourceChar != null && dataSourceChar != null) {
-                Log.i(TAG, "ANCS already subscribed, checking companion service")
-                readCompanionStatus()
-                return@GattCallback
-            }
-
-            notificationSourceChar = ancsService.getCharacteristic(AncsConstants.NOTIFICATION_SOURCE_UUID)
-            controlPointChar = ancsService.getCharacteristic(AncsConstants.CONTROL_POINT_UUID)
-            dataSourceChar = ancsService.getCharacteristic(AncsConstants.DATA_SOURCE_UUID)
-
-            if (notificationSourceChar == null || dataSourceChar == null) {
-                Log.e(TAG, "Missing ANCS characteristics")
-                _connectionState.value = ConnectionState.Error("ANCS characteristics missing")
-                return@GattCallback
-            }
-
-            // Subscribe to Data Source FIRST (Apple recommendation),
-            // then Notification Source
-            subscribeToCharacteristic(dataSourceChar!!)
+        onServicesDiscoveredCallback = { _, status -> awaitingServices?.complete(status) },
+        onServiceChangedCallback = { gatt ->
+            if (linkConnected && serviceDiscoveryJob?.isActive != true &&
+                _connectionState.value !is ConnectionState.Bonding
+            ) rediscoverServices(gatt)
         },
         onNotificationSourceChanged = { data ->
             _notificationSourceEvents.tryEmit(data)
@@ -222,67 +174,22 @@ class BleConnectionManager(private val context: Context) {
             _dataSourceEvents.tryEmit(data)
         },
         onDescriptorWritten = { descriptor, status ->
-            isWritingDescriptor = false
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                Log.e(TAG, "Descriptor write failed: $status for ${descriptor.characteristic.uuid}")
-                when (descriptor.characteristic.uuid) {
-                    // Without these there is no ANCS session: start over.
-                    AncsConstants.DATA_SOURCE_UUID, AncsConstants.NOTIFICATION_SOURCE_UUID -> gatt?.disconnect()
-                    // Companion subscriptions are optional: carry on with the queue.
-                    else -> processDescriptorWriteQueue()
-                }
-                return@GattCallback
+            pendingDescriptorWrite?.let { (expected, result) ->
+                if (descriptor === expected) result.complete(status)
             }
-
-            val charUuid = descriptor.characteristic.uuid
-            when (charUuid) {
-                AncsConstants.DATA_SOURCE_UUID -> {
-                    Log.i(TAG, "Subscribed to Data Source, now subscribing to Notification Source")
-                    notificationSourceChar?.let { subscribeToCharacteristic(it) }
-                }
-                AncsConstants.NOTIFICATION_SOURCE_UUID -> {
-                    Log.i(TAG, "Subscribed to Notification Source — ANCS session active!")
-                    gatt?.device?.address?.let { address ->
-                        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                            .edit().putString(KEY_PAIRED_IPHONE, address).apply()
-                    }
-                    // The bonded-but-no-ANCS retry connects with autoReconnect off; a working
-                    // session should reconnect on its own again.
-                    if (targetDevice != null) autoReconnect = true
-                    // Show initial name (may be truncated BLE name)
-                    val deviceName = resolveDeviceName()
-                    _connectionState.value = ConnectionState.Connected(deviceName)
-                    // Read the real iPhone name from GAP service
-                    readGapDeviceName()
-                    // Read companion status to notify iPhone app
-                    readCompanionStatus()
-                    // Subscribe to call state from companion app (if available)
-                    scope.launch {
-                        delay(500) // Small delay to avoid GATT queue congestion
-                        subscribeToCallState()
-                        // Then set up music control (AMS), once the reads above have settled
-                        delay(1000)
-                        this@BleConnectionManager.gatt?.let { g ->
-                            ams.attach(g).forEach { subscribeToCharacteristic(it) }
-                        }
-                    }
-                }
-                AmsConstants.ENTITY_UPDATE_UUID -> ams.onEntityUpdateSubscribed()
-            }
-
-            // Process next queued descriptor write
-            processDescriptorWriteQueue()
         },
         onCharacteristicWritten = { characteristic, status ->
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 Log.e(TAG, "Characteristic write failed: $status for ${characteristic.uuid}")
             }
-            ams.onCharacteristicWritten(characteristic.uuid, status)
+            if (characteristic === controlPointChar) {
+                pendingControlPointWrite?.complete(status == BluetoothGatt.GATT_SUCCESS)
+            }
+            ams.onCharacteristicWritten(characteristic, status)
         },
         onMtuChanged = { mtu, status ->
             Log.i(TAG, "MTU negotiated: $mtu (status=$status)")
-            // After MTU negotiation, discover services
-            gatt?.discoverServices()
+            awaitingMtu?.complete(Unit)
         },
         onCharacteristicReadCallback = { characteristic, value ->
             onCharacteristicRead(characteristic.uuid, value)
@@ -295,29 +202,158 @@ class BleConnectionManager(private val context: Context) {
         }
     )
 
+    private fun discoverServices(link: BluetoothGatt, negotiateMtu: Boolean = false) {
+        if (serviceDiscoveryJob?.isActive == true) return
+        serviceDiscoveryJob = scope.launch {
+            if (negotiateMtu) {
+                val result = CompletableDeferred<Unit>()
+                awaitingMtu = result
+                try {
+                    // Discovery can proceed at the default MTU if the stack omits the callback.
+                    if (link.requestMtu(TARGET_MTU)) withTimeoutOrNull(MTU_TIMEOUT_MS) { result.await() }
+                } finally {
+                    if (awaitingMtu === result) awaitingMtu = null
+                }
+            }
+
+            val result = CompletableDeferred<Int>()
+            awaitingServices = result
+            val status = try {
+                val timeout = pairingAwareTimeout(link, SERVICE_DISCOVERY_TIMEOUT_MS)
+                if (link.discoverServices()) withTimeoutOrNull(timeout) { result.await() } else null
+            } finally {
+                if (awaitingServices === result) awaitingServices = null
+            }
+            if (status == BluetoothGatt.GATT_SUCCESS) onServicesDiscovered(link)
+            else failGatt(link, "Service discovery failed (status=$status)")
+        }
+    }
+
+    private fun rediscoverServices(link: BluetoothGatt) {
+        // iOS can discard pre-bond subscriptions or move handles after a Service Changed event.
+        // Invalidate the ANCS session before reusing any handles or notification UIDs.
+        _connectionState.value = ConnectionState.Connecting(resolveDeviceName())
+        clearCharacteristics()
+        discoverServices(link)
+    }
+
+    private fun onServicesDiscovered(link: BluetoothGatt) {
+        val service = link.getService(AncsConstants.ANCS_SERVICE_UUID)
+        if (service == null) {
+            val device = link.device
+            val bondState = device.bondState
+            if (bondState != BluetoothDevice.BOND_BONDED) {
+                _connectionState.value = ConnectionState.Bonding(resolveDeviceName())
+                if (bondState == BluetoothDevice.BOND_NONE && !device.createBond()) {
+                    failGatt(link, "Could not start pairing")
+                }
+                return
+            }
+
+            autoReconnect = false
+            closeGatt(link)
+            if (++serviceDiscoveryRetries <= MAX_SERVICE_DISCOVERY_RETRIES) {
+                Log.w(TAG, "Bonded but ANCS not found, retry $serviceDiscoveryRetries/$MAX_SERVICE_DISCOVERY_RETRIES")
+                reconnectJob = scope.launch {
+                    delay(2_000L)
+                    connect(device, autoReconnect = false, retryDiscovery = true)
+                }
+            } else {
+                _connectionState.value = ConnectionState.NotificationsUnavailable
+            }
+            return
+        }
+
+        serviceDiscoveryRetries = 0
+        val dataSource = service.getCharacteristic(AncsConstants.DATA_SOURCE_UUID)
+        notificationSourceChar = service.getCharacteristic(AncsConstants.NOTIFICATION_SOURCE_UUID)
+        controlPointChar = service.getCharacteristic(AncsConstants.CONTROL_POINT_UUID)
+        if (dataSource == null || notificationSourceChar == null || controlPointChar == null) {
+            failGatt(link, "ANCS characteristics missing")
+            return
+        }
+        // The iPhone can send events as soon as Notification Source is enabled.
+        subscribeToCharacteristic(dataSource)
+    }
+
+    private fun onSubscribed(link: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+        when (characteristic.uuid) {
+            AncsConstants.DATA_SOURCE_UUID -> notificationSourceChar?.let(::subscribeToCharacteristic)
+            AncsConstants.NOTIFICATION_SOURCE_UUID -> {
+                val preferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                val address = link.device.address
+                if (preferences.getString(KEY_PAIRED_IPHONE, null) != address) {
+                    preferences.edit().putString(KEY_PAIRED_IPHONE, address).apply()
+                }
+                autoReconnect = true
+                reconnectDelay = INITIAL_RECONNECT_DELAY_MS
+                val name = resolveDeviceName()
+                _connectionState.value = ConnectionState.Connected(name)
+                Log.i(TAG, "ANCS session active")
+                if (name == "iPhone") readGapDeviceName()
+
+                val hasCompanion = link.getService(AncsConstants.COMPANION_SERVICE_UUID) != null
+                val hasAms = link.getService(AmsConstants.AMS_SERVICE_UUID) != null
+                if (hasCompanion || hasAms) optionalServicesJob = scope.launch {
+                    if (hasCompanion) {
+                        delay(500)
+                        readCompanionStatus()
+                        subscribeToCallState()
+                    }
+                    if (hasAms) {
+                        delay(1000)
+                        ams.attach(link).forEach(::subscribeToCharacteristic)
+                    }
+                }
+            }
+            AmsConstants.ENTITY_UPDATE_UUID -> ams.onEntityUpdateSubscribed()
+        }
+    }
+
+    private fun failGatt(link: BluetoothGatt, reason: String) {
+        if (link !== gatt) return
+        Log.w(TAG, reason)
+        closeGatt(link)
+        _connectionState.value = ConnectionState.Error(reason)
+        if (autoReconnect && targetDevice != null) scheduleReconnect()
+    }
+
+    private fun closeGatt(link: BluetoothGatt, disconnectLink: Boolean = true) {
+        gatt = null
+        linkConnected = false
+        cachedDeviceName = null
+        directConnectTimeout?.cancel()
+        bondDiscoveryJob?.cancel()
+        clearCharacteristics()
+        if (disconnectLink) link.disconnect()
+        link.close()
+    }
+
     /**
      * Connect to a BLE device (iPhone).
      */
-    fun connect(device: BluetoothDevice, autoReconnect: Boolean = true) {
+    fun connect(device: BluetoothDevice, autoReconnect: Boolean = true) =
+        connect(device, autoReconnect, retryDiscovery = false)
+
+    private fun connect(device: BluetoothDevice, autoReconnect: Boolean, retryDiscovery: Boolean) {
         // Guard: skip if already connected or connecting to this device
         val currentState = _connectionState.value
         if (gatt != null && gatt?.device?.address == device.address &&
-            (currentState is ConnectionState.Connected || currentState is ConnectionState.Connecting)) {
+            currentState.isLinkInUse) {
             Log.d(TAG, "Already connected/connecting to ${device.address}, skipping")
             return
         }
 
-        reconnectJob?.cancel()
+        if (!retryDiscovery) reconnectJob?.cancel()
         this.autoReconnect = autoReconnect
         this.userDisconnected = false
         this.targetDevice = device
-        this.serviceDiscoveryRetries = 0
+        if (!retryDiscovery) serviceDiscoveryRetries = 0
 
-        _connectionState.value = ConnectionState.Connecting(if (isTruncatedBleName(device.name ?: "")) "iPhone" else (device.name ?: "iPhone"))
+        _connectionState.value = ConnectionState.Connecting(displayName(device.name))
 
         // A new link starts from scratch: stale characteristics would make it skip the ANCS subscription.
-        clearCharacteristics()
-        gatt?.close()
+        gatt?.let(::closeGatt)
         gatt = connectGatt(device, autoConnect = false) // faster initial connection
     }
 
@@ -328,7 +364,7 @@ class BleConnectionManager(private val context: Context) {
         // Guard: skip if already connected or connecting to this device
         val currentState = _connectionState.value
         if (gatt != null && gatt?.device?.address == device.address &&
-            (currentState is ConnectionState.Connected || currentState is ConnectionState.Connecting)) {
+            currentState.isLinkInUse) {
             Log.d(TAG, "Already connected/connecting to ${device.address}, skipping reconnect")
             return
         }
@@ -339,10 +375,9 @@ class BleConnectionManager(private val context: Context) {
         this.userDisconnected = false
         this.serviceDiscoveryRetries = 0
 
-        _connectionState.value = ConnectionState.Connecting(if (isTruncatedBleName(device.name ?: "")) "iPhone" else (device.name ?: "iPhone"))
+        _connectionState.value = ConnectionState.Connecting(displayName(device.name))
 
-        clearCharacteristics()
-        gatt?.close()
+        gatt?.let(::closeGatt)
         gatt = connectGatt(device, autoConnect = true) // chipset whitelist, battery efficient
     }
 
@@ -364,6 +399,11 @@ class BleConnectionManager(private val context: Context) {
             Log.w(TAG, "connectGatt failed (Bluetooth off?)")
             _connectionState.value = ConnectionState.Disconnected()
             if (autoReconnect) scheduleReconnect()
+        } else if (!autoConnect) {
+            directConnectTimeout = scope.launch {
+                delay(pairingAwareTimeout(connection, DIRECT_CONNECTION_TIMEOUT_MS))
+                if (!linkConnected) failGatt(connection, "Bluetooth connection timed out")
+            }
         }
         return connection
     }
@@ -383,22 +423,39 @@ class BleConnectionManager(private val context: Context) {
     /** The stack is gone: our BluetoothGatt is dead and no disconnect callback will come. */
     fun onBluetoothOff() {
         reconnectJob?.cancel()
-        clearCharacteristics()
-        gatt?.close()
-        gatt = null
+        gatt?.let { closeGatt(it, disconnectLink = false) }
         _connectionState.value = ConnectionState.Disconnected("Bluetooth off")
     }
 
     /**
      * Write to the ANCS Control Point characteristic.
      */
-    fun writeControlPoint(data: ByteArray): Boolean {
-        val gatt = this.gatt ?: return false
-        val char = controlPointChar ?: return false
-
-        char.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-        char.value = data
-        return gatt.writeCharacteristic(char)
+    suspend fun writeControlPoint(data: ByteArray): ControlPointWrite {
+        val link = gatt ?: return ControlPointWrite.FAILED
+        val char = controlPointChar ?: return ControlPointWrite.FAILED
+        return controlPointLock.withLock {
+            if (link !== gatt || char !== controlPointChar) return@withLock ControlPointWrite.FAILED
+            val completion = CompletableDeferred<Boolean>()
+            pendingControlPointWrite = completion
+            try {
+                when (link.writeCharacteristic(char, data, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)) {
+                    BluetoothStatusCodes.ERROR_GATT_WRITE_REQUEST_BUSY -> return@withLock ControlPointWrite.NOT_QUEUED
+                    BluetoothStatusCodes.SUCCESS -> Unit
+                    else -> return@withLock ControlPointWrite.FAILED
+                }
+                when (withTimeoutOrNull(CONTROL_POINT_TIMEOUT_MS) { completion.await() }) {
+                    true -> ControlPointWrite.ACKNOWLEDGED
+                    false -> ControlPointWrite.FAILED
+                    null -> {
+                        // The result is unknown. Close this session before accepting another write.
+                        failGatt(link, "ANCS write timed out")
+                        ControlPointWrite.FAILED
+                    }
+                }
+            } finally {
+                pendingControlPointWrite = null
+            }
+        }
     }
 
     /** Cached real device name read from GAP characteristic */
@@ -420,11 +477,11 @@ class BleConnectionManager(private val context: Context) {
         }?.name
 
         // Prefer the bonded name, fall back to GATT device name
-        val rawName = bondedName ?: gatt?.device?.name ?: "iPhone"
-
-        // If the name is a truncated BLE name, show "iPhone" instead
-        return if (isTruncatedBleName(rawName)) "iPhone" else rawName
+        return displayName(bondedName ?: gatt?.device?.name)
     }
+
+    private fun displayName(name: String?): String =
+        if (name.isNullOrBlank() || isTruncatedBleName(name)) "iPhone" else name
 
     private fun isTruncatedBleName(name: String): Boolean {
         return name.startsWith("AncsBrid", ignoreCase = true) ||
@@ -508,6 +565,9 @@ class BleConnectionManager(private val context: Context) {
         Log.i(TAG, "Subscribing to call state characteristic")
     }
 
+    val canQuickReply: Boolean get() = gatt?.getService(AncsConstants.COMPANION_SERVICE_UUID)
+        ?.getCharacteristic(AncsConstants.QUICK_REPLY_CHARACTERISTIC_UUID) != null
+
     /**
      * Write quick reply payload to the iPhone companion app via BLE.
      * Format: "callerName|replyMessage"
@@ -526,9 +586,8 @@ class BleConnectionManager(private val context: Context) {
             return
         }
         val data = payload.toByteArray(Charsets.UTF_8)
-        char.value = data
-        char.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-        val success = gatt.writeCharacteristic(char)
+        val success = gatt.writeCharacteristic(char, data, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) ==
+            BluetoothStatusCodes.SUCCESS
         Log.i(TAG, "writeQuickReply: wrote ${data.size} bytes, success=$success")
     }
 
@@ -536,10 +595,7 @@ class BleConnectionManager(private val context: Context) {
         autoReconnect = false
         userDisconnected = true
         reconnectJob?.cancel()
-        gatt?.disconnect()
-        gatt?.close()
-        gatt = null
-        clearCharacteristics()
+        gatt?.let(::closeGatt)
         targetDevice = null
         _connectionState.value = ConnectionState.Idle
     }
@@ -548,6 +604,7 @@ class BleConnectionManager(private val context: Context) {
      * Get the bonded iPhone device if one exists.
      */
     fun getBondedIPhone(): BluetoothDevice? {
+        targetDevice?.takeIf { it.bondState == BluetoothDevice.BOND_BONDED }?.let { return it }
         savedIPhone(context)?.let { return it }
         val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
         val adapter = bluetoothManager.adapter ?: return null
@@ -564,44 +621,55 @@ class BleConnectionManager(private val context: Context) {
     }
 
     private fun subscribeToCharacteristic(characteristic: BluetoothGattCharacteristic) {
-        val gatt = this.gatt ?: return
+        val link = gatt ?: return
+        descriptorWriteQueue.addLast(characteristic)
+        if (descriptorWriteJob?.isActive == true) return
 
-        gatt.setCharacteristicNotification(characteristic, true)
-
-        val descriptor = characteristic.getDescriptor(AncsConstants.CCCD_UUID)
-        if (descriptor == null) {
-            Log.e(TAG, "CCCD not found for ${characteristic.uuid}")
-            return
-        }
-
-        descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-
-        // Queue the write since BLE only allows one outstanding GATT operation at a time
-        descriptorWriteQueue.add(characteristic to descriptor)
-        if (!isWritingDescriptor) {
-            processDescriptorWriteQueue()
-        }
-    }
-
-    private fun processDescriptorWriteQueue() {
-        if (descriptorWriteQueue.isEmpty()) return
-        val gatt = this.gatt ?: return
-        val entry = descriptorWriteQueue.poll() ?: return
-        isWritingDescriptor = true
-        if (!gatt.writeDescriptor(entry.second)) {
-            // The stack is busy with another GATT operation (a read, an ANCS request), so
-            // no callback will come and the queue would stall. Try again shortly.
-            Log.w(TAG, "writeDescriptor rejected for ${entry.first.uuid}, retrying")
-            scope.launch {
-                delay(300)
-                if (this@BleConnectionManager.gatt === gatt) {
-                    descriptorWriteQueue.addFirst(entry)
-                    isWritingDescriptor = false
-                    processDescriptorWriteQueue()
+        descriptorWriteJob = scope.launch {
+            while (descriptorWriteQueue.isNotEmpty()) {
+                val next = descriptorWriteQueue.removeFirst()
+                val descriptor = next.getDescriptor(AncsConstants.CCCD_UUID)
+                if (descriptor != null && link.setCharacteristicNotification(next, true) && writeDescriptor(link, descriptor)) {
+                    onSubscribed(link, next)
+                    continue
+                }
+                val reason = "Could not subscribe to ${next.uuid}"
+                when (next.uuid) {
+                    AncsConstants.DATA_SOURCE_UUID, AncsConstants.NOTIFICATION_SOURCE_UUID -> {
+                        failGatt(link, "ANCS subscription failed ($reason)")
+                        return@launch
+                    }
+                    else -> Log.w(TAG, reason)
                 }
             }
         }
     }
+
+    private suspend fun writeDescriptor(link: BluetoothGatt, descriptor: BluetoothGattDescriptor): Boolean {
+        val result = CompletableDeferred<Int>()
+        pendingDescriptorWrite = descriptor to result
+        val timeout = pairingAwareTimeout(link, DESCRIPTOR_TIMEOUT_MS)
+        try {
+            repeat(DESCRIPTOR_WRITE_ATTEMPTS) { attempt ->
+                val status = link.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                when (status) {
+                    BluetoothStatusCodes.SUCCESS -> {
+                        return withTimeoutOrNull(timeout) { result.await() } == BluetoothGatt.GATT_SUCCESS
+                    }
+                    BluetoothStatusCodes.ERROR_GATT_WRITE_REQUEST_BUSY -> {
+                        if (attempt < DESCRIPTOR_WRITE_ATTEMPTS - 1) delay(DESCRIPTOR_RETRY_DELAY_MS)
+                    }
+                    else -> return false
+                }
+            }
+            return false
+        } finally {
+            if (pendingDescriptorWrite?.second === result) pendingDescriptorWrite = null
+        }
+    }
+
+    private fun pairingAwareTimeout(link: BluetoothGatt, timeout: Long): Long =
+        if (link.device.bondState == BluetoothDevice.BOND_BONDED) timeout else PAIRING_TIMEOUT_MS
 
     /** In [ReconnectMode.ADVERTISE] the iPhone reconnects to us; AncsService advertises for it. */
     private val reconnectsByAdvertising: Boolean
@@ -619,19 +687,21 @@ class BleConnectionManager(private val context: Context) {
     }
 
     private fun clearCharacteristics() {
+        serviceDiscoveryJob?.cancel()
+        serviceDiscoveryJob = null
+        descriptorWriteJob?.cancel()
+        descriptorWriteJob = null
+        optionalServicesJob?.cancel()
+        pendingControlPointWrite?.complete(false)
         notificationSourceChar = null
         controlPointChar = null
-        dataSourceChar = null
         descriptorWriteQueue.clear()
-        isWritingDescriptor = false
         ams.reset()
     }
 
     fun destroy() {
         autoReconnect = false
-        reconnectJob?.cancel()
-        gatt?.disconnect()
-        gatt?.close()
-        gatt = null
+        scope.cancel()
+        gatt?.let(::closeGatt)
     }
 }

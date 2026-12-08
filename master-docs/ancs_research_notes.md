@@ -34,7 +34,7 @@
 
 **Notification Attribute IDs**: AppIdentifier(0), Title(1), Subtitle(2), Message(3), MessageSize(4), Date(5), PositiveActionLabel(6), NegativeActionLabel(7)
 
-**Important**: Variable-length attributes (Title, Subtitle, Message, action labels) require a 2-byte LE max-length parameter in the Control Point request. Fixed attributes (AppIdentifier, Date, MessageSize) do NOT.
+**Important:** Only Title, Subtitle and Message take a 2-byte little-endian maximum length in the Control Point request. Request an action label by its attribute ID alone. [Nordic ANCS client](https://github.com/nrfconnect/sdk-nrf/blob/main/subsys/bluetooth/services/ancs_client.c)
 
 **Subscribe to Data Source BEFORE Notification Source** (Apple recommendation).
 

@@ -184,6 +184,31 @@ class DataSourceAssemblerTest {
     }
 
     @Test
+    fun `a byte at a time preserves split headers and UTF-8 text`() {
+        val message = "Tin nhắn mới ⌚"
+        val bytes = buildResponse(0, 7, listOf(0 to "com.example.test", 2 to "", 3 to message))
+        assembler.expectNotificationAttributes(uid = 7, requestedAttributes = listOf(0, 2, 3), category = 0, flags = 0)
+
+        for (index in 0 until bytes.lastIndex) {
+            assertNull(assembler.onDataReceived(byteArrayOf(bytes[index])))
+        }
+        val result = assembler.onDataReceived(byteArrayOf(bytes.last()))!!
+        assertEquals("com.example.test", result.appIdentifier)
+        assertEquals("", result.subtitle)
+        assertEquals(message, result.message)
+    }
+
+    @Test
+    fun `late data for a different uid cannot complete the current response`() {
+        val attributes = listOf(0 to "com.example.test", 1 to "An")
+        assembler.expectNotificationAttributes(uid = 8, requestedAttributes = listOf(0, 1), category = 0, flags = 0)
+
+        assertNull(assembler.onDataReceived(buildResponse(0, 7, attributes)))
+        assertEquals(8L, assembler.onDataReceived(buildResponse(0, 8, attributes))!!.uid)
+        assertNull(assembler.onDataReceived(buildResponse(0, 8, attributes)))
+    }
+
+    @Test
     fun `reset clears state`() {
         assembler.expectNotificationAttributes(
             uid = 1,

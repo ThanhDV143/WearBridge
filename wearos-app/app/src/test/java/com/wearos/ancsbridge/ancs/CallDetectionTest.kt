@@ -13,7 +13,7 @@ class CallDetectionTest {
         message: String,
         app: String = "net.whatsapp.WhatsApp",
         category: Int = AncsConstants.CATEGORY_SOCIAL,
-        positive: Boolean = false
+        positive: String? = null
     ) = CallDetection.isIncomingCall(category, app, title, message, positive, callApps)
 
     @Test
@@ -25,8 +25,9 @@ class CallDetectionTest {
     fun `VoIP call wording counts`() {
         assertTrue(detect("Marie", "☎ Incoming voice call"))
         assertTrue(detect("Marie", "Incoming video call"))
-        assertTrue(detect("Paul is calling", "", app = "com.example.voip", positive = true))
+        assertTrue(detect("Paul is calling", "", app = "com.example.voip", positive = "Answer"))
         assertTrue(detect("Marie", "Ringing…"))
+        assertTrue(detect("An", "Cuộc gọi video đến", app = "com.example.voip", positive = "Nghe máy"))
     }
 
     @Test
@@ -35,6 +36,9 @@ class CallDetectionTest {
         assertFalse(detect("Marie", "video call at 8?"))
         assertFalse(detect("Marie", "I'm bringing food"))
         assertFalse(detect("Marie", "Appel vocal manqué ☎"))
-        assertFalse(detect("Marie", "Incoming call", app = "com.example.chat", positive = false))
+        assertFalse(detect("Marie", "Incoming call", app = "com.example.chat", positive = "Mark as read"))
+        assertFalse(detect("An", "Cuộc gọi video nhỡ"))
+        assertFalse(detect("An", "Cuộc gọi đến", category = AncsConstants.CATEGORY_MISSED_CALL))
+        assertFalse(detect("An", "☎ Số điện thoại mới đây"))
     }
 }

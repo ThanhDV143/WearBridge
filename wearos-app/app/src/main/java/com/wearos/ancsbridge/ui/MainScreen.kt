@@ -15,17 +15,19 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.wear.compose.foundation.lazy.ScalingLazyColumn
 import androidx.wear.compose.material3.Button
 import androidx.wear.compose.material3.ButtonDefaults
@@ -39,6 +41,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
 import androidx.wear.compose.material3.Icon
 import com.wearos.ancsbridge.model.ConnectionState
+import com.wearos.ancsbridge.phone.PhoneFeaturesActivity
 import com.wearos.ancsbridge.viewmodel.MainViewModel
 
 @SuppressLint("MissingPermission")
@@ -63,7 +66,8 @@ fun MainScreen(viewModel: MainViewModel, onPairWithoutApp: () -> Unit) {
 @SuppressLint("MissingPermission")
 @Composable
 fun HomeScreen(viewModel: MainViewModel, onPairNewDevice: () -> Unit) {
-    val connectionState by viewModel.connectionState.collectAsState()
+    val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
+    val context = LocalContext.current
 
     ScalingLazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -186,7 +190,7 @@ fun HomeScreen(viewModel: MainViewModel, onPairNewDevice: () -> Unit) {
             else -> {
                 // Idle / Disconnected / Error — show reconnect or pair
 
-                if (viewModel.hasBondedIPhone()) {
+                if (connectionState is ConnectionState.NotificationsUnavailable || viewModel.hasBondedIPhone()) {
                     // Has a bonded device — show reconnecting state
                     item {
                         Column(
@@ -201,13 +205,22 @@ fun HomeScreen(viewModel: MainViewModel, onPairNewDevice: () -> Unit) {
                             )
                             Spacer(modifier = Modifier.height(8.dp))
                             Text(
-                                if (connectionState is ConnectionState.Error)
-                                    (connectionState as ConnectionState.Error).message
-                                else "iPhone not in range",
+                                when (val state = connectionState) {
+                                    is ConnectionState.Error -> state.message
+                                    ConnectionState.NotificationsUnavailable -> "Paired · notifications unavailable"
+                                    else -> "iPhone not in range"
+                                },
                                 textAlign = TextAlign.Center,
                                 fontSize = 13.sp,
                                 color = Color(0xFF9CA3AF)
                             )
+                            if (connectionState is ConnectionState.NotificationsUnavailable) {
+                                Text(
+                                    ConnectionState.NotificationsUnavailable.HELP,
+                                    textAlign = TextAlign.Center,
+                                    fontSize = 11.sp
+                                )
+                            }
                         }
                     }
 
@@ -272,6 +285,11 @@ fun HomeScreen(viewModel: MainViewModel, onPairNewDevice: () -> Unit) {
                 }
             }
         }
+        item {
+            Button(onClick = { context.startActivity(PhoneFeaturesActivity.intent(context)) }) {
+                Text("iPhone features")
+            }
+        }
     }
 }
 
@@ -282,9 +300,13 @@ fun PairNewDeviceScreen(
     onDismiss: () -> Unit,
     onPairWithoutApp: () -> Unit
 ) {
-    val connectionState by viewModel.connectionState.collectAsState()
-    val isScanning by viewModel.isScanning.collectAsState()
-    val scanStatus by viewModel.scanStatus.collectAsState()
+    val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
+    val isScanning by viewModel.isScanning.collectAsStateWithLifecycle()
+    val scanStatus by viewModel.scanStatus.collectAsStateWithLifecycle()
+
+    DisposableEffect(viewModel) {
+        onDispose(viewModel::stopScan)
+    }
 
     // Auto-dismiss when connected
     if (connectionState is ConnectionState.Connected) {
@@ -314,6 +336,20 @@ fun PairNewDeviceScreen(
                     fontSize = 12.sp,
                     color = Color(0xFF9CA3AF)
                 )
+            }
+        }
+
+        if (connectionState is ConnectionState.NotificationsUnavailable) {
+            item {
+                Text(
+                    ConnectionState.NotificationsUnavailable.HELP,
+                    textAlign = TextAlign.Center,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(horizontal = 12.dp)
+                )
+            }
+            item {
+                Button(onClick = { viewModel.startService() }) { Text("Reconnect") }
             }
         }
 

@@ -2,6 +2,8 @@ import SwiftUI
 
 struct StatusView: View {
     @EnvironmentObject var viewModel: BLEViewModel
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var isVisible = false
     @State private var showFeatureSheet = false
     @State private var showAddWatch = false
 
@@ -264,6 +266,17 @@ struct StatusView: View {
             .fullScreenCover(isPresented: $showAddWatch) {
                 AddWatchView(viewModel: viewModel)
             }
+        }
+        .onAppear {
+            isVisible = true
+            viewModel.peripheralManager.setWatchRefreshActive(scenePhase == .active)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            viewModel.peripheralManager.setWatchRefreshActive(isVisible && phase == .active)
+        }
+        .onDisappear {
+            isVisible = false
+            viewModel.peripheralManager.setWatchRefreshActive(false)
         }
     }
 

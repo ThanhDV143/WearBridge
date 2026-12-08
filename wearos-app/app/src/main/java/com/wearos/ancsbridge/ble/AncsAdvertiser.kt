@@ -2,6 +2,7 @@ package com.wearos.ancsbridge.ble
 
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattServer
 import android.bluetooth.BluetoothGattServerCallback
 import android.bluetooth.BluetoothManager
@@ -55,11 +56,15 @@ class AncsAdvertiser(private val context: Context) {
         gattServer = bluetoothManager.openGattServer(context, object : BluetoothGattServerCallback() {
             override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
                 Log.i(TAG, "Incoming link ${device.address} status=$status newState=$newState")
-                if (newState == BluetoothProfile.STATE_CONNECTED) {
+                if (status == BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_CONNECTED) {
                     trySend(device)
                 }
             }
         })
+        if (gattServer == null) {
+            close(IllegalStateException("Could not open Bluetooth GATT server"))
+            return@callbackFlow
+        }
 
         val callback = object : AdvertiseCallback() {
             override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {

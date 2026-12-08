@@ -105,6 +105,9 @@ class AmsMediaSession(
     }
     private var player: AmsPlayer? = null
     private var session: MediaSession? = null
+    private var postedNotification: NowPlayingNotification? = null
+
+    private data class NowPlayingNotification(val title: String, val text: String, val ongoing: Boolean)
 
     /** Must be called on the main thread. */
     fun update(state: AmsState?) {
@@ -133,17 +136,21 @@ class AmsMediaSession(
             Log.i(TAG, "Extra actions offered: ${offered.map { it.label }}")
         }
 
+        val content = NowPlayingNotification(displayTitle(state), state.artist.ifBlank { state.playerName }, state.isPlaying)
+        if (content == postedNotification) return
+
         val notification = Notification.Builder(context, AncsApplication.CHANNEL_MEDIA)
             .setSmallIcon(R.drawable.ic_music)
-            .setContentTitle(displayTitle(state))
-            .setContentText(state.artist.ifBlank { state.playerName })
+            .setContentTitle(content.title)
+            .setContentText(content.text)
             .setStyle(Notification.MediaStyle().setMediaSession(session.platformToken))
             .setCategory(Notification.CATEGORY_TRANSPORT)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setOnlyAlertOnce(true)
-            .setOngoing(state.isPlaying)
+            .setOngoing(content.ongoing)
             .build()
         notificationManager.notify(NOTIFICATION_ID, notification)
+        postedNotification = content
     }
 
     fun release() {
@@ -153,6 +160,7 @@ class AmsMediaSession(
         player?.release()
         player = null
         offeredActions = emptyList()
+        postedNotification = null
         notificationManager.cancel(NOTIFICATION_ID)
         Log.i(TAG, "Media session released")
     }

@@ -15,7 +15,15 @@ import com.wearos.ancsbridge.model.AncsNotification
  */
 class RedeliveryFilter(private val capacity: Int = 200) {
 
-    private val seen = LinkedHashSet<String>()
+    private val seen = LinkedHashSet<NotificationKey>()
+
+    private data class NotificationKey(
+        val appIdentifier: String,
+        val title: String,
+        val subtitle: String,
+        val message: String,
+        val date: String
+    )
 
     /**
      * Records the notification.
@@ -25,13 +33,13 @@ class RedeliveryFilter(private val capacity: Int = 200) {
         val date = notification.date
         if (date.isNullOrEmpty()) return false
 
-        val key = listOf(
+        val key = NotificationKey(
             notification.appIdentifier,
             notification.title,
             notification.subtitle.orEmpty(),
             notification.message,
             date
-        ).joinToString(SEPARATOR)
+        )
 
         if (!seen.add(key)) return true
 
@@ -41,10 +49,5 @@ class RedeliveryFilter(private val capacity: Int = 200) {
             oldest.remove()
         }
         return false
-    }
-
-    private companion object {
-        // Unit separator: cannot appear in notification text, so fields can't run together
-        const val SEPARATOR = "\u001F"
     }
 }

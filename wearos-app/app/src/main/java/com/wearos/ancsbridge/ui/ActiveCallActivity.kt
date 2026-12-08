@@ -64,7 +64,7 @@ class ActiveCallActivity : ComponentActivity() {
 
         val callerName = intent.getStringExtra(EXTRA_CALLER_NAME).orEmpty()
         val notificationUid = intent.getLongExtra(EXTRA_NOTIFICATION_UID, -1)
-        val endLabel = intent.getStringExtra(EXTRA_END_LABEL) ?: "End Call"
+        val endLabel = intent.getStringExtra(EXTRA_END_LABEL)?.takeIf { it.isNotBlank() }
 
         registerReceiver(
             callEndedReceiver,
@@ -87,7 +87,6 @@ class ActiveCallActivity : ComponentActivity() {
                                 }
                             )
                         }
-                        finish()
                     }
                 )
             }
@@ -105,7 +104,7 @@ class ActiveCallActivity : ComponentActivity() {
 @Composable
 fun ActiveCallScreen(
     callerName: String,
-    endLabel: String,
+    endLabel: String?,
     onEndCall: () -> Unit
 ) {
     Column(
@@ -135,7 +134,7 @@ fun ActiveCallScreen(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        Button(
+        if (endLabel != null) Button(
             onClick = onEndCall,
             modifier = Modifier.size(56.dp),
             shape = CircleShape,

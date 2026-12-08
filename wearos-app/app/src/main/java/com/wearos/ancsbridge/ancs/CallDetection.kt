@@ -12,23 +12,25 @@ import com.wearos.ancsbridge.ble.AncsConstants
 object CallDetection {
 
     private val ringing = Regex(
-        """\bincoming\s+(voice\s+|video\s+|audio\s+)?call\b|\bis\s+calling\b|\bringing\b|☎""",
+        """\bincoming\s+(voice\s+|video\s+|audio\s+)?call\b|\bis\s+calling\b|\bringing\b|cuộc gọi (thoại |video )?đến|đang gọi""",
         RegexOption.IGNORE_CASE
     )
-    private val missed = Regex("""\bmissed\b|\bmanqu""", RegexOption.IGNORE_CASE)
+    private val missed = Regex("""\bmissed\b|\bmanqu|cuộc gọi (thoại |video )?nhỡ""", RegexOption.IGNORE_CASE)
+    private val answerLabels = setOf("answer", "accept", "answer on iphone", "nghe máy", "trả lời", "chấp nhận")
 
     fun isIncomingCall(
         categoryId: Int,
         appIdentifier: String,
         title: String,
         message: String,
-        hasPositiveAction: Boolean,
+        positiveActionLabel: String?,
         callApps: Set<String>
     ): Boolean {
         if (categoryId == AncsConstants.CATEGORY_INCOMING_CALL) return true
+        if (categoryId == AncsConstants.CATEGORY_MISSED_CALL) return false
         val text = "$title $message"
         if (missed.containsMatchIn(text) || !ringing.containsMatchIn(text)) return false
         // A ringing call offers an action (Answer), or comes from a known call app.
-        return hasPositiveAction || appIdentifier in callApps
+        return positiveActionLabel?.trim()?.lowercase() in answerLabels || appIdentifier in callApps
     }
 }

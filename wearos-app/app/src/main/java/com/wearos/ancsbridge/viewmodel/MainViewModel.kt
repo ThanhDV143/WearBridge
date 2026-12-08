@@ -19,7 +19,6 @@ import com.wearos.ancsbridge.ble.ReconnectMode
 import com.wearos.ancsbridge.model.ConnectionState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -54,37 +53,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val discoveredAppleDevices = mutableMapOf<String, ScanResult>()
 
     /**
-     * Scan for Apple devices for 5 seconds, then connect to the strongest signal.
-     * No device list is rendered — the scan runs silently with status updates.
+     * Scan for the iOS companion for up to 10 seconds and connect to the first match.
      */
     fun scanAndConnect() {
         if (_isScanning.value) return
         _isScanning.value = true
         _scanStatus.value = "Looking for WearBridge app..."
-        discoveredAppleDevices.clear()
-
         scanJob = viewModelScope.launch {
-            // Phase 1: Scan for companion app (10 seconds)
-            var found = false
-            launch {
-                delay(10_000)
-                if (_isScanning.value && !found) {
-                    _scanStatus.value = "WearBridge app not found.\nOpen it on your iPhone."
-                    stopScan()
-                }
-            }
-
             try {
-                scanner.scanForCompanion().collect { result ->
-                    found = true
-                    val name = result.device.name ?: result.device.address
-                    Log.i("MainViewModel", "Found companion: $name rssi=${result.rssi}")
-                    _scanStatus.value = "Found iPhone! Connecting..."
-                    stopScan()
-                    ReconnectMode.set(getApplication(), ReconnectMode.AUTO_CONNECT)
-                    connectToDevice(result.device.address)
-                    return@collect
+                val result = withTimeoutOrNull(10_000L) { scanner.scanForCompanion().first() }
+                if (result == null) {
+                    _scanStatus.value = "WearBridge app not found.\nOpen it on your iPhone."
+                    _isScanning.value = false
+                    return@launch
                 }
+                val name = result.device.name ?: result.device.address
+                Log.i("MainViewModel", "Found companion: $name rssi=${result.rssi}")
+                _scanStatus.value = "Found iPhone! Connecting..."
+                ReconnectMode.set(getApplication(), ReconnectMode.AUTO_CONNECT)
+                connectToDevice(result.device.address)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _scanStatus.value = "Scan error: ${e.message}"
                 _isScanning.value = false

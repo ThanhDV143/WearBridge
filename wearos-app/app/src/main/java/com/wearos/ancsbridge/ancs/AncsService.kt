@@ -11,14 +11,21 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.Bitmap
+import android.graphics.drawable.Icon
+import android.os.Bundle
 import android.os.IBinder
 import android.os.Vibrator
 import android.util.Log
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
+import androidx.core.graphics.drawable.IconCompat
 import com.wearos.ancsbridge.ams.AmsMediaSession
 import androidx.wear.ongoing.OngoingActivity
 import androidx.wear.ongoing.Status
 import com.wearos.ancsbridge.AncsApplication
+import com.wearos.ancsbridge.BuildConfig
+import com.wearos.ancsbridge.accessory.AccessoryReplies
 import com.wearos.ancsbridge.R
 import com.wearos.ancsbridge.ble.AncsAdvertiser
 import com.wearos.ancsbridge.ble.AncsConstants
@@ -29,10 +36,13 @@ import com.wearos.ancsbridge.ble.ReconnectMode
 import com.wearos.ancsbridge.model.AncsEvent
 import com.wearos.ancsbridge.model.AncsNotification
 import com.wearos.ancsbridge.model.ConnectionState
+import com.wearos.ancsbridge.phone.PhoneFeatures
+import com.wearos.ancsbridge.phone.PhoneFeaturesActivity
 import com.wearos.ancsbridge.ui.ActiveCallActivity
 import com.wearos.ancsbridge.ui.IncomingCallActivity
 import com.wearos.ancsbridge.ui.MainActivity
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -44,9 +54,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
 
 /**
  * Foreground service that manages the BLE connection to iPhone and ANCS notification pipeline.
@@ -61,6 +75,7 @@ class AncsService : Service() {
         private const val TAG = "AncsService"
         private const val SERVICE_NOTIFICATION_ID = 1
         private const val NOTIFICATION_ID_BASE = 1000
+        private const val EXTRA_NOTIFICATION_SOURCE = "com.wearos.ancsbridge.notificationSource"
 
         const val ACTION_START = "com.wearos.ancsbridge.START"
         const val ACTION_STOP = "com.wearos.ancsbridge.STOP"
@@ -70,13 +85,31 @@ class AncsService : Service() {
         const val ACTION_PERFORM_NOTIFICATION_ACTION = "com.wearos.ancsbridge.PERFORM_ACTION"
         const val ACTION_SEND_QUICK_REPLY = "com.wearos.ancsbridge.QUICK_REPLY"
         const val ACTION_CLEAR_ALL = "com.wearos.ancsbridge.CLEAR_ALL"
+        const val ACTION_ACCESSORY_REPLIES = "com.wearos.ancsbridge.ACCESSORY_REPLIES"
+        const val EXTRA_ACCESSORY_ENABLED = "accessory_enabled"
+        internal const val ACTION_DEBUG_EVENT = "com.wearos.ancsbridge.DEBUG_EVENT"
+        internal const val ACTION_DEBUG_CONNECTION = "com.wearos.ancsbridge.DEBUG_CONNECTION"
+        internal const val ACTION_DEBUG_SOURCE_ICON = "com.wearos.ancsbridge.DEBUG_SOURCE_ICON"
+        internal const val EXTRA_DEBUG_SOURCE = "debug_source"
+        internal const val EXTRA_DEBUG_RESPONSE = "debug_response"
+        internal const val EXTRA_DEBUG_STATE = "debug_state"
+        internal const val EXTRA_DEBUG_ICON_SOURCE = "debug_icon_source"
+        internal const val EXTRA_DEBUG_ICON_IMAGE = "debug_icon_image"
+        internal const val EXTRA_DEBUG_ICON_STATUS = "debug_icon_status"
         const val EXTRA_DEVICE_ADDRESS = "device_address"
         const val EXTRA_ACTION_ID = "action_id"
         const val EXTRA_QUICK_REPLY_TEXT = "quick_reply_text"
         const val NOTIFICATION_ID_CALL = 999
         private const val CONTROL_POINT_WRITE_ATTEMPTS = 5
         private const val CONTROL_POINT_RETRY_DELAY_MS = 200L
+        private const val ATTRIBUTE_RESPONSE_TIMEOUT_MS = 3_000L
+        private const val MAX_PENDING_ATTRIBUTES = 64
         private const val MAX_ACTIVE_NOTIFICATIONS = 20 // Android limit is 25; keep headroom
+
+        private val callApps = setOf(
+            "net.whatsapp.WhatsApp", "net.whatsapp.WhatsAppSMB", "com.apple.mobilephone", "com.apple.facetime"
+        )
+        private val alarmApps = setOf("com.apple.mobiletimer", "com.apple.reminders", "com.apple.mobilecal")
 
         // ReconnectMode.ADVERTISE: some watches restart Bluetooth without a STATE_CHANGED
         // broadcast (OnePlus Watch 2's co-processor handover), silently dropping the
@@ -97,31 +130,30 @@ class AncsService : Service() {
     private lateinit var notificationManager: NotificationManager
     private lateinit var vibrator: Vibrator
     private lateinit var amsMediaSession: AmsMediaSession
+    private lateinit var accessoryReplies: AccessoryReplies
 
     private val dataSourceAssembler = DataSourceAssembler()
-    private val appNameCache = mutableMapOf<String, String>()
+    private val ancsDateFormat by lazy { SimpleDateFormat("yyyyMMdd'T'HHmmss", Locale.US) }
     private val redeliveryFilter = RedeliveryFilter()
 
     // Track active notification IDs in posting order (oldest first) for auto-cleanup
     private val activeNotificationIds = ArrayDeque<Int>()
 
-    // Vibration cooldown — don't vibrate more than once every 3 seconds
-
-    // Reconnection grace period — suppress vibration for notifications arriving
-    // in the first 60 seconds after subscribing (they're backlog, not truly new)
-    private var subscriptionTime = 0L
     private var activeCallUid: Long = -1
+    private var activeCallFlags = 0
     // ANCS uid of the "call in progress" notification, shown as an ongoing activity
     private var ongoingCallUid: Long = -1
-    private val reconnectionGracePeriodMs = 60_000L
-
-    // Serial queue for Control Point requests
-    private val attributeRequestQueue = Channel<AttributeRequest>(Channel.BUFFERED)
-    private var requestProcessorJob: Job? = null
+    // Keep one queued request per UID and wake the worker when anything can be processed.
+    private val attributeRequestsReady = Channel<Unit>(Channel.CONFLATED)
+    private val pendingAttributes = LinkedHashMap<Long, AttributeRequest>()
+    private var attributeResponse: CompletableDeferred<AncsNotification?>? = null
+    private val pendingActions = mutableSetOf<Long>()
+    private var sessionGeneration = 0
 
     private data class AttributeRequest(
         val event: AncsEvent,
-        val requestedAttributes: List<Int>
+        val requestedAttributes: List<Int>,
+        val debugResponse: ByteArray?
     )
 
     override fun onCreate() {
@@ -131,6 +163,7 @@ class AncsService : Service() {
         advertiser = AncsAdvertiser(this)
         notificationManager = getSystemService(NotificationManager::class.java)
         vibrator = getSystemService(Vibrator::class.java)
+        accessoryReplies = AccessoryReplies(this, scope, ::refreshSourceIcon)
 
         // Register bond state receiver
         registerReceiver(connectionManager.bondStateReceiver, BondStateReceiver.intentFilter)
@@ -167,44 +200,22 @@ class AncsService : Service() {
         // Update service notification and shared state based on connection state
         scope.launch {
             connectionManager.connectionState.collectLatest { state ->
-                // Publish to shared flow so ViewModel can observe
-                _sharedConnectionState.value = state
-
-                val text = when (state) {
-                    is ConnectionState.Idle -> "Idle"
-                    is ConnectionState.Scanning -> "Scanning..."
-                    is ConnectionState.Connecting -> "Connecting to ${state.deviceName ?: "iPhone"}..."
-                    is ConnectionState.Bonding -> "Pairing with ${state.deviceName ?: "iPhone"}..."
-                    is ConnectionState.Connected -> {
-                        subscriptionTime = System.currentTimeMillis()
-                        "Connected to ${state.deviceName ?: "iPhone"}"
-                    }
-                    is ConnectionState.Disconnected -> "Disconnected"
-                    is ConnectionState.Error -> "Error: ${state.message}"
-                }
-                // The link dropped while a call was ringing: its REMOVED will never come.
-                if (state !is ConnectionState.Connected && state !is ConnectionState.Connecting &&
-                    activeCallUid != -1L
-                ) {
-                    Log.i(TAG, "Link lost during a call; dismissing the call screen")
-                    endActiveCall()
-                }
-                // Its REMOVED will never come either, and the notification is not
-                // dismissable by hand.
-                if (state !is ConnectionState.Connected && state !is ConnectionState.Connecting &&
-                    ongoingCallUid != -1L
-                ) {
-                    Log.i(TAG, "Link lost during a call in progress; removing its ongoing activity")
-                    notificationManager.cancel(notificationIdForUid(ongoingCallUid))
-                    clearOngoingCall()
-                }
-                notificationManager.notify(SERVICE_NOTIFICATION_ID, buildServiceNotification(text))
-
+                updateConnectionState(state)
                 // ReconnectMode.ADVERTISE: advertise while the link is down so the iPhone can
                 // come back. Not on Idle: it's also the initial value, which can arrive after
                 // onStartCommand started advertising; user Disconnect stops it explicitly.
                 when (state) {
-                    is ConnectionState.Connected -> stopAdvertising()
+                    is ConnectionState.Connected -> {
+                        stopAdvertising()
+                        advertiser.close()
+                        accessoryReplies.resume()
+                    }
+                    is ConnectionState.Connecting,
+                    is ConnectionState.Bonding -> stopAdvertising()
+                    ConnectionState.NotificationsUnavailable -> {
+                        stopAdvertising()
+                        advertiser.close()
+                    }
                     is ConnectionState.Disconnected, is ConnectionState.Error -> startAdvertisingForBondedIPhone()
                     else -> Unit
                 }
@@ -219,6 +230,32 @@ class AncsService : Service() {
 
         // Start the attribute request processor
         startRequestProcessor()
+    }
+
+    private fun updateConnectionState(state: ConnectionState) {
+        if (_sharedConnectionState.value is ConnectionState.Connected && state !is ConnectionState.Connected) {
+            // ANCS UIDs and their actions are scoped to one session.
+            sessionGeneration++
+            pendingAttributes.clear()
+            attributeResponse?.complete(null)
+            dataSourceAssembler.reset()
+            activeNotificationIds.forEach(notificationManager::cancel)
+            activeNotificationIds.clear()
+            if (activeCallUid != -1L) endActiveCall()
+            if (ongoingCallUid != -1L) clearOngoingCall()
+        }
+        _sharedConnectionState.value = state
+        val text = when (state) {
+            ConnectionState.Idle -> "Idle"
+            ConnectionState.Scanning -> "Scanning..."
+            is ConnectionState.Connecting -> "Connecting to ${state.deviceName ?: "iPhone"}..."
+            is ConnectionState.Bonding -> "Pairing with ${state.deviceName ?: "iPhone"}..."
+            is ConnectionState.Connected -> "Connected to ${state.deviceName ?: "iPhone"}"
+            ConnectionState.NotificationsUnavailable -> "Paired · notifications unavailable"
+            is ConnectionState.Disconnected -> "Disconnected"
+            is ConnectionState.Error -> "Error: ${state.message}"
+        }
+        notificationManager.notify(SERVICE_NOTIFICATION_ID, buildServiceNotification(text))
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -239,6 +276,7 @@ class AncsService : Service() {
             }
             ACTION_DISCONNECT -> {
                 stopAdvertising()
+                advertiser.close()
                 connectionManager.disconnect()
             }
             ACTION_RECONNECT -> {
@@ -254,9 +292,31 @@ class AncsService : Service() {
             ACTION_SEND_QUICK_REPLY -> {
                 val replyText = intent.getStringExtra(EXTRA_QUICK_REPLY_TEXT) ?: return START_STICKY
                 val callerName = intent.getStringExtra("caller_name") ?: "Unknown"
-                val payload = "$callerName|$replyText"
-                Log.i(TAG, "Sending quick reply via BLE: $payload")
-                connectionManager.writeQuickReply(payload)
+                val uid = intent.getLongExtra(NotificationActionReceiver.EXTRA_NOTIFICATION_UID, -1)
+                performNotificationAction(uid, AncsConstants.ACTION_NEGATIVE) {
+                    connectionManager.writeQuickReply("$callerName|$replyText")
+                }
+            }
+            ACTION_DEBUG_EVENT -> if (BuildConfig.DEBUG && _sharedConnectionState.value is ConnectionState.Connected &&
+                connectionManager.connectionState.value !is ConnectionState.Connected
+            ) {
+                intent.getByteArrayExtra(EXTRA_DEBUG_SOURCE)?.let { source ->
+                    handleNotificationSourceEvent(source, intent.getByteArrayExtra(EXTRA_DEBUG_RESPONSE))
+                }
+            }
+            ACTION_DEBUG_CONNECTION -> if (BuildConfig.DEBUG && connectionManager.connectionState.value !is ConnectionState.Connected) {
+                when (intent.getStringExtra(EXTRA_DEBUG_STATE)) {
+                    "connected" -> updateConnectionState(ConnectionState.Connected("ANCS test"))
+                    "disconnected" -> updateConnectionState(ConnectionState.Disconnected())
+                    "unavailable" -> updateConnectionState(ConnectionState.NotificationsUnavailable)
+                }
+            }
+            ACTION_DEBUG_SOURCE_ICON -> if (BuildConfig.DEBUG && _sharedConnectionState.value is ConnectionState.Connected &&
+                connectionManager.connectionState.value !is ConnectionState.Connected
+            ) {
+                val source = intent.getStringExtra(EXTRA_DEBUG_ICON_SOURCE) ?: return START_STICKY
+                intent.getStringExtra(EXTRA_DEBUG_ICON_IMAGE)?.let { accessoryReplies.receiveSourceIcon(source, it) }
+                intent.getStringExtra(EXTRA_DEBUG_ICON_STATUS)?.let { accessoryReplies.receiveSourceIconStatus(source, it) }
             }
             ACTION_CLEAR_ALL -> {
                 Log.i(TAG, "Clearing all notifications (${activeNotificationIds.size} tracked)")
@@ -268,9 +328,14 @@ class AncsService : Service() {
             }
             ACTION_STOP -> {
                 stopAdvertising()
+                advertiser.close()
                 connectionManager.disconnect()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
+            }
+            ACTION_ACCESSORY_REPLIES -> {
+                if (intent.getBooleanExtra(EXTRA_ACCESSORY_ENABLED, false)) accessoryReplies.enable()
+                else accessoryReplies.disable()
             }
         }
         return START_STICKY
@@ -280,6 +345,8 @@ class AncsService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        updateConnectionState(ConnectionState.Idle)
+        stopForeground(STOP_FOREGROUND_REMOVE)
         try {
             unregisterReceiver(connectionManager.bondStateReceiver)
         } catch (_: IllegalArgumentException) { }
@@ -287,9 +354,10 @@ class AncsService : Service() {
             unregisterReceiver(bluetoothStateReceiver)
         } catch (_: IllegalArgumentException) { }
         amsMediaSession.release()
+        accessoryReplies.stop()
         connectionManager.destroy()
         advertiser.close()
-        attributeRequestQueue.close()
+        attributeRequestsReady.close()
         scope.cancel()
     }
 
@@ -305,6 +373,7 @@ class AncsService : Service() {
                     Log.w(TAG, "Bluetooth going off: resetting connection")
                     stopAdvertising()
                     advertiser.close()
+                    accessoryReplies.stop("Bluetooth is off")
                     connectionManager.onBluetoothOff()
                 }
                 BluetoothAdapter.STATE_ON -> {
@@ -324,21 +393,23 @@ class AncsService : Service() {
      */
     private fun startAdvertisingForBondedIPhone() {
         if (ReconnectMode.get(this) != ReconnectMode.ADVERTISE) return
+        if (!scanner.isBluetoothEnabled) return
         if (connectionManager.isUserDisconnected) return
+        if (connectionManager.connectionState.value.isLinkInUse) return
         if (advertiseJob?.isActive == true) return
         advertiseJob = scope.launch {
-            while (isActive) {
+            while (isActive && scanner.isBluetoothEnabled && !connectionManager.connectionState.value.isLinkInUse) {
+                if (connectionManager.getBondedIPhone() == null) break
                 try {
-                    withTimeoutOrNull(ADVERTISE_REFRESH_MS) {
-                        advertiser.advertise(background = true).collect { device ->
-                            // Unbonded devices only get in through the pairing screen
-                            if (device.bondState == BluetoothDevice.BOND_BONDED) {
-                                Log.i(TAG, "Bonded iPhone reconnected: ${device.address}")
-                                connectionManager.connect(device, autoReconnect = false)
-                            } else {
-                                Log.i(TAG, "Ignoring incoming link from unbonded ${device.address}")
-                            }
+                    val device = withTimeoutOrNull(ADVERTISE_REFRESH_MS) {
+                        advertiser.advertise(background = true).first {
+                            it.bondState == BluetoothDevice.BOND_BONDED
                         }
+                    }
+                    if (device != null) {
+                        Log.i(TAG, "Bonded iPhone reconnected: ${device.address}")
+                        connectionManager.connect(device, autoReconnect = false)
+                        return@launch
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -347,6 +418,7 @@ class AncsService : Service() {
                     delay(ADVERTISE_RETRY_MS)
                 }
             }
+            advertiser.close()
         }
     }
 
@@ -358,6 +430,7 @@ class AncsService : Service() {
     /** Dismisses the call screen, Telecom call and call notification. */
     private fun endActiveCall() {
         activeCallUid = -1
+        activeCallFlags = 0
         vibrator.cancel()
         notificationManager.cancel(NOTIFICATION_ID_CALL)
         AncsConnectionService.endActiveCall()
@@ -367,6 +440,7 @@ class AncsService : Service() {
     }
 
     private fun tryReconnectBonded() {
+        if (connectionManager.connectionState.value.isLinkInUse) return
         val device = connectionManager.getBondedIPhone()
         if (device != null && ReconnectMode.get(this) == ReconnectMode.ADVERTISE) {
             Log.i(TAG, "Found bonded device: ${device.name ?: device.address}, advertising for it")
@@ -380,7 +454,7 @@ class AncsService : Service() {
         }
     }
 
-    private fun handleNotificationSourceEvent(data: ByteArray) {
+    private fun handleNotificationSourceEvent(data: ByteArray, debugResponse: ByteArray? = null) {
         val event = NotificationSourceParser.parse(data) ?: run {
             Log.w(TAG, "Failed to parse NS event")
             return
@@ -397,31 +471,7 @@ class AncsService : Service() {
                     return
                 }
 
-                // Also skip during grace period (non-flagged backlog)
-                val now = System.currentTimeMillis()
-                if ((now - subscriptionTime) < reconnectionGracePeriodMs && !event.isIncomingCall) {
-                    Log.d(TAG, "Skipping NS event during grace period uid=${event.notificationUid}")
-                    return
-                }
-
-                // MODIFIED on active call = call was answered on iPhone.
-                // Transition the call overlay to "Active on iPhone" state.
-                if (event.isModified && event.isIncomingCall && activeCallUid == event.notificationUid) {
-                    Log.i(TAG, "Call MODIFIED (answered on iPhone) uid=${event.notificationUid}")
-                    vibrator.cancel()
-                    // Cancel the CallStyle notification — no longer ringing
-                    notificationManager.cancel(NOTIFICATION_ID_CALL)
-                    // Stop ringing in Telecom too: while its call rings it holds a
-                    // FULL_WAKE_LOCK, keeping the screen on for the whole call
-                    AncsConnectionService.endActiveCall()
-                    // Tell the activity to transition to "active call" UI
-                    sendBroadcast(Intent(IncomingCallActivity.ACTION_CALL_ANSWERED).apply {
-                        setPackage(packageName)
-                    })
-                    return
-                }
-
-                if (event.isIncomingCall) {
+                if (event.isIncomingCall && !event.isSilent && activeCallUid != event.notificationUid) {
                     // IMMEDIATELY show call screen — don't wait for attribute fetch.
                     // The NS payload already tells us it's a call. We'll update
                     // the caller name later if attributes arrive in time.
@@ -436,9 +486,9 @@ class AncsService : Service() {
                         message = "",
                         date = null,
                         appDisplayName = "Phone",
-                        positiveActionLabel = "Answer",
-                        negativeActionLabel = "Decline"
-                    ))
+                        positiveActionLabel = "Answer on iPhone".takeIf { event.hasPositiveAction },
+                        negativeActionLabel = "Decline".takeIf { event.hasNegativeAction }
+                    ), attributesPending = true)
                 }
 
                 // Build list of attributes to request
@@ -453,11 +503,16 @@ class AncsService : Service() {
                 if (event.hasNegativeAction) attrs.add(AncsConstants.ATTR_NEGATIVE_ACTION_LABEL)
 
                 // Enqueue attribute fetch (for all notifications including calls)
-                scope.launch {
-                    attributeRequestQueue.send(AttributeRequest(event, attrs))
+                pendingAttributes.remove(event.notificationUid)
+                if (pendingAttributes.size < MAX_PENDING_ATTRIBUTES) {
+                    pendingAttributes[event.notificationUid] = AttributeRequest(event, attrs, debugResponse)
+                    attributeRequestsReady.trySend(Unit)
+                } else {
+                    Log.w(TAG, "ANCS attribute request queue full")
                 }
             }
             event.isRemoved -> {
+                pendingAttributes.remove(event.notificationUid)
                 // Cancel the Android notification and remove from tracking
                 val removedId = notificationIdForUid(event.notificationUid)
                 notificationManager.cancel(removedId)
@@ -479,7 +534,7 @@ class AncsService : Service() {
 
     /**
      * Handle call state pushed from the iOS companion app via BLE.
-     * This is the "Live Call Status" feature — more reliable than ANCS MODIFIED events.
+     * This is the "Live Call Status" feature. ANCS modifications alone do not confirm an answer.
      * Values: 0x00=idle, 0x01=ringing, 0x02=active (answered), 0x03=ended
      */
     private fun handleCompanionCallState(data: ByteArray) {
@@ -509,38 +564,33 @@ class AncsService : Service() {
                 // Call ended on iPhone — dismiss everything
                 if (activeCallUid != -1L) {
                     Log.i(TAG, "Companion: call ended on iPhone, dismissing overlay")
-                    activeCallUid = -1
-                    vibrator.cancel()
-                    notificationManager.cancel(NOTIFICATION_ID_CALL)
-                    AncsConnectionService.endActiveCall()
-                    sendBroadcast(Intent(IncomingCallActivity.ACTION_CALL_ENDED).apply {
-                        setPackage(packageName)
-                    })
+                    endActiveCall()
                 }
             }
         }
     }
 
     private fun handleDataSourceEvent(data: ByteArray) {
-        val notification = dataSourceAssembler.onDataReceived(data)
-        if (notification != null) {
-            Log.i(TAG, "Notification complete: ${notification.title} - ${notification.message}")
-            scope.launch {
-                postNotification(notification)
-            }
-        }
+        val response = attributeResponse ?: return
+        if (!response.isCompleted) dataSourceAssembler.onDataReceived(data)?.let(response::complete)
     }
 
     private fun startRequestProcessor() {
-        requestProcessorJob = scope.launch {
-            for (request in attributeRequestQueue) {
-                processAttributeRequest(request)
+        scope.launch {
+            for (signal in attributeRequestsReady) {
+                while (true) {
+                    val request = pendingAttributes.values.firstOrNull() ?: break
+                    processAttributeRequest(request)
+                }
             }
         }
     }
 
     private suspend fun processAttributeRequest(request: AttributeRequest) {
         val event = request.event
+        if (pendingAttributes[event.notificationUid] !== request) return
+        val response = CompletableDeferred<AncsNotification?>()
+        attributeResponse = response
 
         // Prepare the assembler to expect this response
         dataSourceAssembler.expectNotificationAttributes(
@@ -557,23 +607,31 @@ class AncsService : Service() {
             hasNegativeAction = event.hasNegativeAction
         )
 
-        val success = writeControlPointWithRetry(cpData)
-        if (!success) {
-            Log.e(TAG, "Failed to write Control Point for uid=${event.notificationUid}")
+        try {
+            val written = if (BuildConfig.DEBUG && request.debugResponse != null) {
+                val split = minOf(7, request.debugResponse.size)
+                handleDataSourceEvent(request.debugResponse.copyOfRange(0, split))
+                handleDataSourceEvent(request.debugResponse.copyOfRange(split, request.debugResponse.size))
+                true
+            } else {
+                writeControlPointWithRetry(cpData) { pendingAttributes[event.notificationUid] === request }
+            }
+            val notification = if (written) {
+                withTimeoutOrNull(ATTRIBUTE_RESPONSE_TIMEOUT_MS) { response.await() }
+            } else null
+            if (pendingAttributes[event.notificationUid] === request) {
+                pendingAttributes.remove(event.notificationUid)
+                if (notification != null) postNotification(notification, event.isModified)
+                else Log.w(TAG, "No ANCS attributes for uid=${event.notificationUid}")
+            }
+        } finally {
+            attributeResponse = null
             dataSourceAssembler.reset()
         }
-
-        // The response will come asynchronously via dataSourceEvents -> handleDataSourceEvent
-        // We add a small delay before processing the next request to allow the DS response to complete
-        kotlinx.coroutines.delay(500)
     }
 
-    private suspend fun postNotification(notification: AncsNotification) {
-        val isPreExisting = notification.eventFlags and AncsConstants.EVENT_FLAG_PRE_EXISTING != 0
-
-        Log.d(TAG, "postNotification: uid=${notification.uid} cat=${notification.categoryId} " +
-            "flags=0x${notification.eventFlags.toString(16)} app=${notification.appIdentifier} " +
-            "title=${notification.title} preExisting=$isPreExisting")
+    private fun postNotification(notification: AncsNotification, isUpdate: Boolean) {
+        val isSilent = notification.eventFlags and AncsConstants.EVENT_FLAG_SILENT != 0
 
         // Resolve app display name if not cached
         val appName = resolveAppName(notification.appIdentifier)
@@ -582,55 +640,42 @@ class AncsService : Service() {
         // Detect incoming calls by category OR by message content
         // WhatsApp sends calls as cat=4 (Social) with "☎" or "Incoming" in message
         // Regular phone may send as cat=1 (IncomingCall) or cat=2 with "Incoming" content
-        val callApps = setOf(
-            "net.whatsapp.WhatsApp", "net.whatsapp.WhatsAppSMB",
-            "com.apple.mobilephone", "com.apple.facetime"
-        )
         val isIncomingCall = CallDetection.isIncomingCall(
             categoryId = notification.categoryId,
             appIdentifier = notification.appIdentifier,
             title = notification.title,
             message = notification.message,
-            hasPositiveAction = notification.positiveActionLabel != null,
+            positiveActionLabel = notification.positiveActionLabel,
             callApps = callApps
         )
 
-        if (isIncomingCall) {
-            Log.i(TAG, "Showing incoming call screen for ${notification.title}")
+        if (isIncomingCall && !isSilent) {
             showIncomingCall(updatedNotification)
-            return
-        }
-
-        // Skip pre-existing notifications — they're already on the phone.
-        if (isPreExisting) {
-            Log.d(TAG, "Skipping pre-existing notification uid=${notification.uid}")
             return
         }
 
         // iOS re-adds some notifications under a new uid without the PreExisting flag
         // (the Phone app's missed call, after every call). Announce each one once.
-        if (redeliveryFilter.isRedelivery(notification)) {
+        val notifId = notificationIdForUid(notification.uid)
+        if (redeliveryFilter.isRedelivery(notification) && !(isUpdate && notifId in activeNotificationIds)) {
             Log.d(TAG, "Skipping redelivered notification uid=${notification.uid}")
             return
         }
 
-        // Grace period and pre-existing checks are now done at the NS event level
-        // (handleNotificationSourceEvent) so we never even fetch attributes for those.
-
         // Route alarm/timer apps to the schedule channel regardless of ANCS category
-        val alarmApps = setOf("com.apple.mobiletimer", "com.apple.reminders", "com.apple.mobilecal")
-        val channelId = if (notification.appIdentifier in alarmApps) {
-            AncsApplication.CHANNEL_SCHEDULE
-        } else {
-            AncsApplication.channelForCategory(notification.categoryId)
+        val channelId = when {
+            isSilent -> AncsApplication.CHANNEL_SILENT
+            notification.appIdentifier in alarmApps -> AncsApplication.CHANNEL_SCHEDULE
+            else -> AncsApplication.channelForCategory(notification.categoryId)
         }
         val iconResId = AppIconMapper.getIconResId(notification.appIdentifier, notification.categoryId)
         Log.d(TAG, "Icon mapping: app='${notification.appIdentifier}' cat=${notification.categoryId} -> resId=$iconResId (default=${R.drawable.ic_notification_default})")
-        val notifId = notificationIdForUid(notification.uid)
 
+        val notificationScreen = if (notification.appIdentifier == "com.apple.MobileSMS" && PhoneFeatures.selectedIPhone(this) != null) {
+            PhoneFeaturesActivity.intent(this, PhoneFeaturesActivity.SMS)
+        } else Intent(this, MainActivity::class.java)
         val contentIntent = PendingIntent.getActivity(
-            this, 0,
-            Intent(this, MainActivity::class.java),
+            this, notifId, notificationScreen,
             PendingIntent.FLAG_IMMUTABLE
         )
 
@@ -644,11 +689,12 @@ class AncsService : Service() {
             .setContentTitle(senderName)
             .setContentText(messagePreview)
             .setSubText(appName ?: notification.appIdentifier)
-            .setTicker("$senderName: $messagePreview")
             .setWhen(notifTime)
             .setShowWhen(true)
             .setAutoCancel(true)
             .setContentIntent(contentIntent)
+            .setOnlyAlertOnce(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(androidCategory(notification.categoryId))
             // Each notification gets a unique group key to prevent Android's auto-grouping.
@@ -656,7 +702,7 @@ class AncsService : Service() {
             // heads-up overlays, vibration, and sound on ALL child notifications.
             .setGroup("ancs_${notification.uid}")
             .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_ALL)
-            .setSound(android.provider.Settings.System.DEFAULT_NOTIFICATION_URI)
+        if (isSilent) builder.setSilent(true)
 
         // MessagingStyle — Samsung One UI Watch renders this with message body
         // in the heads-up overlay, matching native Android-paired notification style.
@@ -681,7 +727,7 @@ class AncsService : Service() {
         }
 
         // Add action buttons if available
-        if (notification.positiveActionLabel != null) {
+        if (!notification.positiveActionLabel.isNullOrBlank()) {
             val positiveIntent = PendingIntent.getBroadcast(
                 this, notifId,
                 NotificationActionReceiver.intent(this, NotificationActionReceiver.ACTION_POSITIVE, notification.uid),
@@ -690,7 +736,7 @@ class AncsService : Service() {
             builder.addAction(R.drawable.ic_check, notification.positiveActionLabel, positiveIntent)
         }
 
-        if (notification.negativeActionLabel != null) {
+        if (!notification.negativeActionLabel.isNullOrBlank()) {
             val negativeIntent = PendingIntent.getBroadcast(
                 this, notifId + 500_000,
                 NotificationActionReceiver.intent(this, NotificationActionReceiver.ACTION_NEGATIVE, notification.uid),
@@ -699,21 +745,41 @@ class AncsService : Service() {
             builder.addAction(R.drawable.ic_close, notification.negativeActionLabel, negativeIntent)
         }
 
-        // Never call setNotificationSilent() — it suppresses the heads-up overlay
-        // on Wear OS. Let the channel handle sound/vibration. We handle vibration
-        // manually via the Vibrator API with cooldown, so no double-buzz.
-
         // Auto-cleanup: evict oldest notifications if approaching the system cap
+        activeNotificationIds.remove(notifId)
         evictOldestIfNeeded()
 
         if (notification.categoryId == AncsConstants.CATEGORY_ACTIVE_CALL) {
             showAsOngoingCall(notification, senderName, notifId, builder)
         }
 
+        applySourceIcon(builder, notification.appIdentifier)
         notificationManager.notify(notifId, builder.build())
         // An update (MODIFIED) re-posts the same ID: keep one entry per notification.
-        activeNotificationIds.remove(notifId)
         activeNotificationIds.addLast(notifId)
+    }
+
+    private fun applySourceIcon(builder: NotificationCompat.Builder, source: String, logFallback: Boolean = true) {
+        builder.addExtras(Bundle().apply { putString(EXTRA_NOTIFICATION_SOURCE, source) })
+        val bitmap = accessoryReplies.sourceIcon(source)
+        if (bitmap != null) {
+            builder.setSmallIcon(IconCompat.createWithBitmap(bitmap)).setLargeIcon(bitmap)
+        } else if (logFallback) {
+            accessoryReplies.logSourceIconFallback(source)
+        }
+    }
+
+    private fun refreshSourceIcon(source: String, bitmap: Bitmap) {
+        val icon = Icon.createWithBitmap(bitmap)
+        for (posted in notificationManager.activeNotifications) {
+            if (!source.equals(posted.notification.extras.getString(EXTRA_NOTIFICATION_SOURCE), ignoreCase = true)) continue
+            val updated = Notification.Builder.recoverBuilder(this, posted.notification)
+                .setSmallIcon(icon)
+                .setLargeIcon(icon)
+                .setOnlyAlertOnce(true)
+                .build()
+            notificationManager.notify(posted.tag, posted.id, updated)
+        }
     }
 
     /**
@@ -729,31 +795,18 @@ class AncsService : Service() {
     }
 
     @SuppressLint("WakelockTimeout")
-    private fun showIncomingCall(notification: AncsNotification) {
+    private fun showIncomingCall(notification: AncsNotification, attributesPending: Boolean = false) {
         val callerName = notification.title.ifEmpty { "Incoming Call" }
         val appName = notification.appDisplayName ?: "Phone"
 
-        // Track active call UID to avoid duplicate showIncomingCall calls
-        if (activeCallUid == notification.uid) {
-            // Already showing — just update caller name if it changed
-            if (callerName != "Incoming Call") {
-                AncsConnectionService.activeConnection?.updateCallerName(callerName)
-                // Also update the IncomingCallActivity via broadcast
-                sendBroadcast(Intent(IncomingCallActivity.ACTION_CALLER_NAME_UPDATED).apply {
-                    setPackage(packageName)
-                    putExtra(IncomingCallActivity.EXTRA_CALLER_NAME, callerName)
-                })
-                Log.i(TAG, "Updated caller name to '$callerName' for uid=${notification.uid}")
-            }
-            return
-        }
+        val isNew = activeCallUid != notification.uid
+        val canAnswer = notification.eventFlags and AncsConstants.EVENT_FLAG_POSITIVE_ACTION != 0
+        val canDecline = notification.eventFlags and AncsConstants.EVENT_FLAG_NEGATIVE_ACTION != 0
+        val canQuickReply = !attributesPending && canDecline && connectionManager.canQuickReply &&
+            notification.appIdentifier == "com.apple.mobilephone"
+        if (isNew && activeCallUid != -1L) AncsConnectionService.endActiveCall()
         activeCallUid = notification.uid
-
-        // 1. Report to Telecom framework — self-managed connection allows
-        //    our foreground service to launch activities while ringing
-        AncsConnectionService.reportIncomingCall(
-            this, notification.uid, callerName, appName
-        )
+        activeCallFlags = notification.eventFlags
 
         // 2. Directly launch call activity — the Telecom self-managed connection
         //    grants us the background activity start exception
@@ -765,25 +818,35 @@ class AncsService : Service() {
             putExtra(IncomingCallActivity.EXTRA_CALLER_NAME, callerName)
             putExtra(IncomingCallActivity.EXTRA_NOTIFICATION_UID, notification.uid)
             putExtra(IncomingCallActivity.EXTRA_APP_NAME, appName)
+            putExtra(IncomingCallActivity.EXTRA_CAN_ANSWER, canAnswer)
+            putExtra(IncomingCallActivity.EXTRA_CAN_DECLINE, canDecline)
+            putExtra(IncomingCallActivity.EXTRA_CAN_QUICK_REPLY, canQuickReply)
         }
-        try {
-            startActivity(callIntent)
-            Log.i(TAG, "Started IncomingCallActivity directly for '$callerName'")
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to start IncomingCallActivity: ${e.message}")
+        if (isNew) {
+            if (canAnswer && canDecline) {
+                // The self-managed Telecom connection also allows the call UI to launch in the background.
+                AncsConnectionService.reportIncomingCall(this, notification.uid, callerName, appName)
+            }
+            try {
+                startActivity(callIntent)
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to start IncomingCallActivity", e)
+            }
+        } else {
+            AncsConnectionService.activeConnection?.updateCallerName(callerName)
+            sendBroadcast(Intent(IncomingCallActivity.ACTION_CALLER_NAME_UPDATED).apply {
+                setPackage(packageName)
+                putExtras(callIntent)
+            })
         }
 
         // 3. Post CallStyle notification as fallback
         val fullScreenPendingIntent = PendingIntent.getActivity(
-            this, 0, callIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val answerPendingIntent = PendingIntent.getActivity(
-            this, 1, callIntent,
+            this, notificationIdForUid(notification.uid), callIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val declinePendingIntent = PendingIntent.getBroadcast(
-            this, 2,
+            this, notificationIdForUid(notification.uid),
             NotificationActionReceiver.intent(this, NotificationActionReceiver.ACTION_NEGATIVE, notification.uid),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -795,65 +858,75 @@ class AncsService : Service() {
             .setSmallIcon(R.drawable.ic_phone)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(Notification.CATEGORY_CALL)
+            .setContentIntent(fullScreenPendingIntent)
             .setFullScreenIntent(fullScreenPendingIntent, true)
             .setOngoing(true)
             .setAutoCancel(false)
+            .setOnlyAlertOnce(true)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setStyle(
-                NotificationCompat.CallStyle.forIncomingCall(
-                    caller, declinePendingIntent, answerPendingIntent
-                )
-            )
-            .build()
-        notificationManager.notify(NOTIFICATION_ID_CALL, callNotification)
-        Log.i(TAG, "Posted CallStyle notification for '$callerName'")
+        if (canAnswer && canDecline) {
+            callNotification.setStyle(NotificationCompat.CallStyle.forIncomingCall(
+                caller, declinePendingIntent, fullScreenPendingIntent
+            ))
+        } else {
+            callNotification.setContentTitle(callerName).setContentText("Incoming call · $appName")
+            if (canAnswer) callNotification.addAction(R.drawable.ic_call_answer, "Answer on iPhone", fullScreenPendingIntent)
+            if (canDecline) callNotification.addAction(R.drawable.ic_call_decline, "Decline", declinePendingIntent)
+        }
+        applySourceIcon(callNotification, notification.appIdentifier, logFallback = !attributesPending)
+        notificationManager.notify(NOTIFICATION_ID_CALL, callNotification.build())
     }
 
 
     /**
-     * Control Point writes are not queued, and only one GATT operation may be outstanding:
-     * a write issued while another is in flight is rejected on the spot. Without a retry
-     * the request is lost — e.g. the attributes of the notification that arrives right
-     * after a call is answered from the watch, whose action write is still in flight.
+     * A read or subscription on the same link can temporarily make the stack busy.
+     * Retry only rejected writes that the stack confirms were never queued.
      */
-    private suspend fun writeControlPointWithRetry(data: ByteArray): Boolean {
+    private suspend fun writeControlPointWithRetry(data: ByteArray, stillCurrent: () -> Boolean): Boolean {
         repeat(CONTROL_POINT_WRITE_ATTEMPTS) { attempt ->
-            if (connectionManager.writeControlPoint(data)) return true
+            if (!stillCurrent()) return false
+            when (connectionManager.writeControlPoint(data)) {
+                BleConnectionManager.ControlPointWrite.ACKNOWLEDGED -> return true
+                BleConnectionManager.ControlPointWrite.FAILED -> return false
+                BleConnectionManager.ControlPointWrite.NOT_QUEUED -> Unit
+            }
             if (attempt < CONTROL_POINT_WRITE_ATTEMPTS - 1) {
-                kotlinx.coroutines.delay(CONTROL_POINT_RETRY_DELAY_MS)
+                delay(CONTROL_POINT_RETRY_DELAY_MS)
             }
         }
         return false
     }
 
-    private fun performNotificationAction(uid: Long, actionId: Int) {
+    private fun performNotificationAction(uid: Long, actionId: Int, onAcknowledged: (() -> Unit)? = null) {
+        if (actionId != AncsConstants.ACTION_POSITIVE && actionId != AncsConstants.ACTION_NEGATIVE) return
+        val generation = sessionGeneration
+        val callFlag = if (actionId == AncsConstants.ACTION_POSITIVE) AncsConstants.EVENT_FLAG_POSITIVE_ACTION
+            else AncsConstants.EVENT_FLAG_NEGATIVE_ACTION
+        val stillCurrent = {
+            generation == sessionGeneration && uid != -1L &&
+                ((activeCallUid == uid && activeCallFlags and callFlag != 0) ||
+                    notificationIdForUid(uid) in activeNotificationIds)
+        }
+        if (!stillCurrent() || !pendingActions.add(uid)) return
         val data = ControlPointWriter.buildPerformNotificationAction(uid, actionId)
         scope.launch {
-            if (!writeControlPointWithRetry(data)) {
-                Log.e(TAG, "Failed to send action $actionId for uid=$uid")
+            try {
+                if (writeControlPointWithRetry(data, stillCurrent)) {
+                    if (generation == sessionGeneration) onAcknowledged?.invoke()
+                    // iOS owns the notification and call lifecycle. Wait for its state event.
+                } else if (stillCurrent()) {
+                    Log.w(TAG, "iPhone action unconfirmed for uid=$uid")
+                    Toast.makeText(this@AncsService, "iPhone action unconfirmed", Toast.LENGTH_SHORT).show()
+                }
+            } finally {
+                pendingActions.remove(uid)
             }
         }
-        // Cancel vibration (in case this is a call answer/decline)
-        vibrator.cancel()
-        // Cancel the Android notification and remove from tracking
-        val notifId = notificationIdForUid(uid)
-        notificationManager.cancel(notifId)
-        activeNotificationIds.remove(notifId)
     }
 
     private fun resolveAppName(appIdentifier: String): String? {
         if (appIdentifier.isEmpty()) return null
-        appNameCache[appIdentifier]?.let { return it }
-
-        // For now, derive a readable name from the bundle ID
-        // A full implementation would use GetAppAttributes, but that requires
-        // another CP/DS round trip. We use a simple mapping instead.
-        val name = knownAppNames[appIdentifier] ?: run {
-            // Extract last component: "com.apple.MobileSMS" -> "MobileSMS"
-            appIdentifier.substringAfterLast(".")
-        }
-        appNameCache[appIdentifier] = name
-        return name
+        return knownAppNames[appIdentifier] ?: appIdentifier.substringAfterLast('.')
     }
 
     private fun buildNotificationText(notification: AncsNotification): String {
@@ -875,8 +948,9 @@ class AncsService : Service() {
     private fun parseAncsDate(date: String?): Long {
         if (date == null) return System.currentTimeMillis()
         return try {
-            val sdf = java.text.SimpleDateFormat("yyyyMMdd'T'HHmmss", java.util.Locale.US)
-            sdf.parse(date)?.time ?: System.currentTimeMillis()
+            val zone = TimeZone.getDefault()
+            if (ancsDateFormat.timeZone != zone) ancsDateFormat.timeZone = zone
+            ancsDateFormat.parse(date)?.time ?: System.currentTimeMillis()
         } catch (_: Exception) {
             System.currentTimeMillis()
         }

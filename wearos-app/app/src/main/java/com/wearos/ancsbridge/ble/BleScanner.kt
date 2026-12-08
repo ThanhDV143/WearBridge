@@ -35,14 +35,14 @@ class BleScanner(private val context: Context) {
      * This is the primary scan mode — finds the iPhone reliably.
      */
     fun scanForCompanion(): Flow<ScanResult> = callbackFlow {
-        if (!isBluetoothEnabled) {
-            close(IllegalStateException("Bluetooth is not enabled"))
+        val scanner = bluetoothAdapter?.bluetoothLeScanner
+        if (scanner == null) {
+            close(IllegalStateException("Bluetooth LE scanning is unavailable"))
             return@callbackFlow
         }
 
         val callback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
-                Log.i(TAG, "Found companion: ${result.device.name ?: result.device.address} rssi=${result.rssi}")
                 trySend(result)
             }
 

@@ -4,8 +4,6 @@ import android.util.Log
 import com.wearos.ancsbridge.ble.AncsConstants
 import com.wearos.ancsbridge.model.AncsNotification
 import java.io.ByteArrayOutputStream
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 
 /**
  * Reassembles fragmented ANCS Data Source responses into complete notifications.
@@ -17,11 +15,6 @@ import java.nio.ByteOrder
  *   [0]    CommandID = 0x00
  *   [1-4]  NotificationUID (uint32 LE)
  *   [5+]   Attribute tuples: [AttrID(1)] [Length(2 LE)] [Data(Length bytes)]
- *
- * Response format for GetAppAttributes (Command 1):
- *   [0]    CommandID = 0x01
- *   [1+]   AppIdentifier (null-terminated UTF-8)
- *   [n+]   Attribute tuples: [AttrID(1)] [Length(2 LE)] [Data(Length bytes)]
  */
 class DataSourceAssembler {
 
@@ -37,7 +30,6 @@ class DataSourceAssembler {
 
     private var state = State.IDLE
     private val buffer = ByteArrayOutputStream()
-    private var commandId: Int = -1
     private var notificationUid: Long = 0
     private var headerParsed = false
 
@@ -86,49 +78,33 @@ class DataSourceAssembler {
      * @return A completed AncsNotification if all attributes have been parsed, null otherwise.
      */
     fun onDataReceived(data: ByteArray): AncsNotification? {
-        if (state == State.IDLE) {
-            // Unexpected data — start fresh header parse
-            state = State.READING_HEADER
-            headerParsed = false
-        }
+        if (state == State.IDLE) return null
 
+        // Only a split header needs bytes from the previous fragment.
+        if (buffer.size() == 0) return tryParse(data)
         buffer.write(data)
-        return tryParse()
+        return tryParse(buffer.toByteArray())
     }
 
-    private fun tryParse(): AncsNotification? {
-        val bytes = buffer.toByteArray()
+    private fun tryParse(bytes: ByteArray): AncsNotification? {
         var offset = 0
 
         // Parse header if not yet done
         if (!headerParsed) {
-            if (bytes.isEmpty()) return null
-
-            commandId = bytes[0].toInt() and 0xFF
-            offset = 1
-
-            when (commandId) {
-                AncsConstants.COMMAND_GET_NOTIFICATION_ATTRIBUTES -> {
-                    if (bytes.size < 5) return null // Need at least CommandID + UID
-                    notificationUid = readUInt32LE(bytes, 1)
-                    offset = 5
-                    headerParsed = true
-                    state = State.READING_ATTRIBUTES
-                }
-                AncsConstants.COMMAND_GET_APP_ATTRIBUTES -> {
-                    // Read null-terminated app identifier
-                    val nullIndex = bytes.indexOf(0.toByte(), fromIndex = 1)
-                    if (nullIndex == -1) return null // Haven't received full app ID yet
-                    offset = nullIndex + 1
-                    headerParsed = true
-                    state = State.READING_ATTRIBUTES
-                }
-                else -> {
-                    Log.w(TAG, "Unknown command ID: $commandId")
-                    reset()
-                    return null
-                }
+            if (bytes.size < 5) {
+                compactBuffer(bytes, 0)
+                return null
             }
+            if (bytes[0].toInt() != AncsConstants.COMMAND_GET_NOTIFICATION_ATTRIBUTES ||
+                readUInt32LE(bytes, 1) != notificationUid
+            ) {
+                Log.d(TAG, "Ignoring data for a different ANCS request")
+                buffer.reset()
+                return null
+            }
+            offset = 5
+            headerParsed = true
+            state = State.READING_ATTRIBUTES
         }
 
         // Parse attribute tuples
@@ -164,7 +140,6 @@ class DataSourceAssembler {
                 // Attribute complete
                 val value = currentAttrData.toString(Charsets.UTF_8.name())
                 attributes[currentAttrId] = value
-                Log.d(TAG, "Attribute $currentAttrId = \"$value\" (${currentAttrLength} bytes)")
 
                 currentAttrId = -1
                 currentAttrLength = -1
@@ -225,17 +200,9 @@ class DataSourceAssembler {
                 ((data[offset + 1].toInt() and 0xFF) shl 8)
     }
 
-    private fun ByteArray.indexOf(byte: Byte, fromIndex: Int = 0): Int {
-        for (i in fromIndex until size) {
-            if (this[i] == byte) return i
-        }
-        return -1
-    }
-
     fun reset() {
         state = State.IDLE
         buffer.reset()
-        commandId = -1
         notificationUid = 0
         headerParsed = false
         attributes.clear()

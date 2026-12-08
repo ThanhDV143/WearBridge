@@ -94,7 +94,7 @@ class AncsConnectionService : ConnectionService() {
             try {
                 pendingCalls.onReported(notificationUid)
                 telecomManager.addNewIncomingCall(handle, extras)
-                Log.i(TAG, "Reported incoming call to Telecom: '$callerName' uid=$notificationUid")
+                Log.i(TAG, "Reported incoming call to Telecom: uid=$notificationUid")
             } catch (e: Exception) {
                 pendingCalls.onReportFailed()
                 Log.e(TAG, "Failed to report incoming call to Telecom: ${e.message}")
@@ -122,7 +122,7 @@ class AncsConnectionService : ConnectionService() {
         val callerName = extras.getString(EXTRA_CALLER_NAME, "Incoming Call")
         val appName = extras.getString(EXTRA_APP_NAME, "Phone")
 
-        Log.i(TAG, "onCreateIncomingConnection: caller='$callerName' uid=$uid app='$appName'")
+        Log.i(TAG, "onCreateIncomingConnection: uid=$uid")
 
         if (pendingCalls.shouldCancelOnCreate(uid)) {
             Log.i(TAG, "Call uid=$uid already ended, cancelling its connection")

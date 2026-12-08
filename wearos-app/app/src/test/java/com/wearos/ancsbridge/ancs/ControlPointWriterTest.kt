@@ -51,20 +51,8 @@ class ControlPointWriterTest {
             maxLength = 128
         )
 
-        // Should contain positive action label (attr 6) and negative action label (attr 7)
-        val attrs = mutableListOf<Int>()
-        var i = 5 // skip command + uid
-        while (i < data.size) {
-            val attrId = data[i].toInt() and 0xFF
-            attrs.add(attrId)
-            i++
-            if (attrId in AncsConstants.VARIABLE_LENGTH_ATTRIBUTES) {
-                i += 2 // skip max length
-            }
-        }
-
-        assertTrue("Should contain positive action label", attrs.contains(AncsConstants.ATTR_POSITIVE_ACTION_LABEL))
-        assertTrue("Should contain negative action label", attrs.contains(AncsConstants.ATTR_NEGATIVE_ACTION_LABEL))
+        // Action labels follow Date as bare attribute IDs, with no max-length bytes.
+        assertArrayEquals(byteArrayOf(5, 6, 7), data.copyOfRange(15, data.size))
     }
 
     @Test

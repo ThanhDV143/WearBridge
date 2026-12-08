@@ -1,0 +1,98 @@
+include:
+  - project.yml
+
+targets:
+  AncsBridge:
+    sources:
+      - AccessoryExtensions/Shared/WatchAccessoryConfiguration.swift
+    dependencies:
+      - target: WearBridgeNotificationProvider
+        embed: true
+      - target: WearBridgeTransport
+        embed: true
+      - target: WearBridgeTransportSecurity
+        embed: true
+    info:
+      path: AccessoryExtensions/AncsBridge-Info.plist
+      properties: &accessory-info
+        NSAccessorySetupKitSupports: [Bluetooth]
+        NSAccessorySetupBluetoothCompanyIdentifiers: []
+        NSAccessorySetupBluetoothNames: [Galaxy Watch]
+        NSAccessorySetupBluetoothServices: [33197A10-2D77-49D6-96C4-B722515F30A1]
+    entitlements:
+      path: AccessoryExtensions/AncsBridge.entitlements
+      properties: &app-group
+        com.apple.security.application-groups: [group.com.wearos.ancsbridge.companion]
+    settings:
+      base:
+        CODE_SIGN_ENTITLEMENTS: AccessoryExtensions/AncsBridge.entitlements
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) WEARBRIDGE_ACCESSORY"
+        SWIFT_VERSION: "5.0"
+
+  WearBridgeNotificationProvider:
+    type: extensionkit-extension
+    platform: iOS
+    deploymentTarget: "26.5"
+    sources: [AccessoryExtensions/DataProvider]
+    info:
+      path: AccessoryExtensions/DataProvider/Info.plist
+      properties:
+        EXAppExtensionAttributes:
+          EXExtensionPointIdentifier: com.apple.accessory-data-provider
+          EXCapabilities: [AccessoryNotifications.NotificationsForwarding]
+    entitlements:
+      path: AccessoryExtensions/DataProvider/DataProvider.entitlements
+      properties:
+        com.apple.developer.accessory-data-provider: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.wearos.ancsbridge.companion.notification-provider
+        SWIFT_VERSION: "5.0"
+        CODE_SIGN_STYLE: Automatic
+
+  WearBridgeTransport:
+    type: extensionkit-extension
+    platform: iOS
+    deploymentTarget: "26.5"
+    sources: [AccessoryExtensions/Transport, AccessoryExtensions/Shared]
+    info:
+      path: AccessoryExtensions/Transport/Info.plist
+      properties:
+        <<: *accessory-info
+        EXAppExtensionAttributes:
+          EXExtensionPointIdentifier: com.apple.accessory-transport-extension
+        NSBluetoothAlwaysUsageDescription: WearBridge connects to your approved watch.
+        UIBackgroundModes: [bluetooth-central]
+    entitlements:
+      path: AccessoryExtensions/Transport/Transport.entitlements
+      properties:
+        <<: *app-group
+        com.apple.developer.accessory-transport-extension: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.wearos.ancsbridge.companion.accessory-transport
+        SWIFT_VERSION: "5.0"
+        CODE_SIGN_STYLE: Automatic
+
+  WearBridgeTransportSecurity:
+    type: extensionkit-extension
+    platform: iOS
+    deploymentTarget: "26.5"
+    sources: [AccessoryExtensions/Security, AccessoryExtensions/Shared]
+    info:
+      path: AccessoryExtensions/Security/Info.plist
+      properties:
+        <<: *accessory-info
+        EXAppExtensionAttributes:
+          EXExtensionPointIdentifier: com.apple.accessory-transport-security
+        NSBluetoothAlwaysUsageDescription: WearBridge sets up encryption with your approved watch.
+    entitlements:
+      path: AccessoryExtensions/Security/Security.entitlements
+      properties:
+        <<: *app-group
+        com.apple.developer.accessory-transport-security: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.wearos.ancsbridge.companion.accessory-security
+        SWIFT_VERSION: "5.0"
+        CODE_SIGN_STYLE: Automatic

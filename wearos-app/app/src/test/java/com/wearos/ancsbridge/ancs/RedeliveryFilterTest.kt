@@ -52,6 +52,17 @@ class RedeliveryFilterTest {
     }
 
     @Test
+    fun `separator characters do not merge distinct title and subtitle`() {
+        val filter = RedeliveryFilter()
+        val first = notification(uid = 1, title = "Sender\u001FGroup").copy(subtitle = "Topic")
+        val second = notification(uid = 2, title = "Sender").copy(subtitle = "Group\u001FTopic")
+
+        assertFalse(filter.isRedelivery(first))
+        assertFalse(filter.isRedelivery(second))
+        assertTrue(filter.isRedelivery(first.copy(uid = 3)))
+    }
+
+    @Test
     fun `a notification without a timestamp is never a redelivery`() {
         val filter = RedeliveryFilter()
 

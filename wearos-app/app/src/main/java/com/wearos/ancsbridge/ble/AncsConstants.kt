@@ -88,12 +88,6 @@ object AncsConstants {
     const val ACTION_POSITIVE = 0
     const val ACTION_NEGATIVE = 1
 
-    // Attributes that take a max-length parameter (2 bytes LE)
-    val VARIABLE_LENGTH_ATTRIBUTES = setOf(
-        ATTR_TITLE, ATTR_SUBTITLE, ATTR_MESSAGE,
-        ATTR_POSITIVE_ACTION_LABEL, ATTR_NEGATIVE_ACTION_LABEL
-    )
-
     // Default max length for variable-length attributes
     const val DEFAULT_MAX_ATTRIBUTE_LENGTH = 255
 
