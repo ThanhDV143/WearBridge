@@ -6,28 +6,24 @@ import org.junit.Test
 
 class CallDetectionTest {
 
-    private val callApps = setOf("net.whatsapp.WhatsApp", "com.apple.mobilephone")
-
     private fun detect(
         title: String,
         message: String,
-        app: String = "net.whatsapp.WhatsApp",
         category: Int = AncsConstants.CATEGORY_SOCIAL,
         positive: String? = null
-    ) = CallDetection.isIncomingCall(category, app, title, message, positive, callApps)
+    ) = CallDetection.isIncomingCall(category, title, message, positive)
 
     @Test
     fun `the incoming call category always counts`() {
-        assertTrue(detect("Marie", "", app = "com.apple.mobilephone", category = AncsConstants.CATEGORY_INCOMING_CALL))
+        assertTrue(detect("Marie", "", category = AncsConstants.CATEGORY_INCOMING_CALL))
     }
 
     @Test
-    fun `VoIP call wording counts`() {
-        assertTrue(detect("Marie", "☎ Incoming voice call"))
-        assertTrue(detect("Marie", "Incoming video call"))
-        assertTrue(detect("Paul is calling", "", app = "com.example.voip", positive = "Answer"))
-        assertTrue(detect("Marie", "Ringing…"))
-        assertTrue(detect("An", "Cuộc gọi video đến", app = "com.example.voip", positive = "Nghe máy"))
+    fun `VoIP call wording requires an explicit answer action`() {
+        assertTrue(detect("Marie", "☎ Incoming voice call", positive = "Answer"))
+        assertTrue(detect("Paul is calling", "", positive = "Answer"))
+        assertTrue(detect("An", "Cuộc gọi video đến", positive = "Nghe máy"))
+        assertFalse(detect("Marie", "Incoming video call"))
     }
 
     @Test
@@ -36,7 +32,8 @@ class CallDetectionTest {
         assertFalse(detect("Marie", "video call at 8?"))
         assertFalse(detect("Marie", "I'm bringing food"))
         assertFalse(detect("Marie", "Appel vocal manqué ☎"))
-        assertFalse(detect("Marie", "Incoming call", app = "com.example.chat", positive = "Mark as read"))
+        assertFalse(detect("Marie", "Incoming call", positive = "Mark as read"))
+        assertFalse(detect("An", "Mình đang gọi cho Lan", positive = "Trả lời"))
         assertFalse(detect("An", "Cuộc gọi video nhỡ"))
         assertFalse(detect("An", "Cuộc gọi đến", category = AncsConstants.CATEGORY_MISSED_CALL))
         assertFalse(detect("An", "☎ Số điện thoại mới đây"))

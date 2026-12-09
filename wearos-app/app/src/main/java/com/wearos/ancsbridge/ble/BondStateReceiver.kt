@@ -29,16 +29,14 @@ class BondStateReceiver(
         val bondState = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.BOND_NONE)
         val prevState = intent.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, BluetoothDevice.BOND_NONE)
 
-        Log.d(TAG, "Bond state changed: ${bondStateName(prevState)} -> ${bondStateName(bondState)} for ${device.address}")
+        Log.d(TAG, "Bond state changed: ${bondStateName(prevState)} -> ${bondStateName(bondState)}")
 
         when (bondState) {
             BluetoothDevice.BOND_BONDED -> {
-                Log.i(TAG, "Device bonded: ${device.address}")
                 onBonded(device)
             }
             BluetoothDevice.BOND_NONE -> {
                 if (prevState == BluetoothDevice.BOND_BONDING) {
-                    Log.w(TAG, "Bond failed for: ${device.address}")
                     onBondFailed(device)
                 }
             }

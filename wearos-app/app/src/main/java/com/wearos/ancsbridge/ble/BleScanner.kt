@@ -81,7 +81,6 @@ class BleScanner(private val context: Context) {
 
         val callback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
-                Log.d(TAG, "Found device: ${result.device.name ?: result.device.address}")
                 trySend(result)
             }
 

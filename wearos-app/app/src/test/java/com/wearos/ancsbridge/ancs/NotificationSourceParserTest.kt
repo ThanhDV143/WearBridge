@@ -83,6 +83,16 @@ class NotificationSourceParserTest {
     }
 
     @Test
+    fun `reject a packet with trailing data`() {
+        assertNull(NotificationSourceParser.parse(ByteArray(9)))
+    }
+
+    @Test
+    fun `reject an unknown event id`() {
+        assertNull(NotificationSourceParser.parse(byteArrayOf(3, 0, 4, 1, 1, 0, 0, 0)))
+    }
+
+    @Test
     fun `parse all categories`() {
         for (cat in 0..11) {
             val data = byteArrayOf(0x00, 0x00, cat.toByte(), 0x00, 0x00, 0x00, 0x00, 0x00)

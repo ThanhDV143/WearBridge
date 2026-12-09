@@ -47,8 +47,7 @@ class AncsApplication : Application() {
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
                 description = "Incoming phone calls from iPhone"
-                setBypassDnd(true)
-                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                lockscreenVisibility = Notification.VISIBILITY_PRIVATE
             },
 
             NotificationChannel(
@@ -81,7 +80,6 @@ class AncsApplication : Application() {
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
                 description = "Calendar reminders, alarms, and timers from iPhone"
-                setBypassDnd(true)
             },
 
             NotificationChannel(
@@ -101,6 +99,12 @@ class AncsApplication : Application() {
                 enableVibration(false)
             },
 
+            NotificationChannel(CHANNEL_VIBRATE, getString(R.string.rule_vibrate), NotificationManager.IMPORTANCE_DEFAULT).apply {
+                setSound(null, null)
+                vibrationPattern = longArrayOf(0, 80)
+                enableVibration(true)
+            },
+
             NotificationChannel(
                 CHANNEL_OTHER,
                 "Other",
@@ -118,14 +122,15 @@ class AncsApplication : Application() {
         // because Android caches channel settings permanently once created.
         private const val CHANNEL_VERSION = "v7"
         const val CHANNEL_SERVICE = "ancs_service_$CHANNEL_VERSION"
-        const val CHANNEL_INCOMING_CALL = "ancs_incoming_call_$CHANNEL_VERSION"
+        const val CHANNEL_INCOMING_CALL = "ancs_incoming_call_v8"
         const val CHANNEL_MESSAGES = "ancs_messages_$CHANNEL_VERSION"
         const val CHANNEL_EMAIL = "ancs_email_$CHANNEL_VERSION"
         const val CHANNEL_SOCIAL = "ancs_social_$CHANNEL_VERSION"
-        const val CHANNEL_SCHEDULE = "ancs_schedule_$CHANNEL_VERSION"
+        const val CHANNEL_SCHEDULE = "ancs_schedule_v8"
         const val CHANNEL_OTHER = "ancs_other_$CHANNEL_VERSION"
         const val CHANNEL_MEDIA = "ancs_media_$CHANNEL_VERSION"
         const val CHANNEL_SILENT = "ancs_silent_$CHANNEL_VERSION"
+        const val CHANNEL_VIBRATE = "ancs_vibrate_$CHANNEL_VERSION"
 
         fun channelForCategory(categoryId: Int): String = when (categoryId) {
             AncsConstants.CATEGORY_INCOMING_CALL -> CHANNEL_INCOMING_CALL

@@ -8,6 +8,7 @@ import android.util.Base64
 /** ADB shell entry point for replaying iPhone notification data on a debug installation. */
 class AncsDebugReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        if (!AncsService.canStart(context)) return
         val service = Intent(context, AncsService::class.java).setAction(intent.action)
         when (intent.action) {
             AncsService.ACTION_DEBUG_EVENT -> {
@@ -17,6 +18,9 @@ class AncsDebugReceiver : BroadcastReceiver() {
                     service.putExtra(AncsService.EXTRA_DEBUG_SOURCE, Base64.decode(source, Base64.NO_WRAP))
                     if (response != null) {
                         service.putExtra(AncsService.EXTRA_DEBUG_RESPONSE, Base64.decode(response, Base64.NO_WRAP))
+                    }
+                    intent.getStringExtra(AncsService.EXTRA_DEBUG_APP_RESPONSE)?.let {
+                        service.putExtra(AncsService.EXTRA_DEBUG_APP_RESPONSE, Base64.decode(it, Base64.NO_WRAP))
                     }
                 } catch (_: IllegalArgumentException) {
                     return

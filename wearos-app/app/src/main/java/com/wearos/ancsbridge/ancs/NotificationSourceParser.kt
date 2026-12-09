@@ -1,5 +1,6 @@
 package com.wearos.ancsbridge.ancs
 
+import com.wearos.ancsbridge.ble.AncsConstants
 import com.wearos.ancsbridge.model.AncsEvent
 
 /**
@@ -17,9 +18,10 @@ object NotificationSourceParser {
     private const val EXPECTED_LENGTH = 8
 
     fun parse(data: ByteArray): AncsEvent? {
-        if (data.size < EXPECTED_LENGTH) return null
+        if (data.size != EXPECTED_LENGTH) return null
 
         val eventId = data[0].toInt() and 0xFF
+        if (eventId !in AncsConstants.EVENT_ID_ADDED..AncsConstants.EVENT_ID_REMOVED) return null
         val eventFlags = data[1].toInt() and 0xFF
         val categoryId = data[2].toInt() and 0xFF
         val categoryCount = data[3].toInt() and 0xFF

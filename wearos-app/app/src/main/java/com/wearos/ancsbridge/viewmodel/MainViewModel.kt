@@ -1,22 +1,22 @@
 package com.wearos.ancsbridge.viewmodel
 
-import android.annotation.SuppressLint
 import android.app.Application
-import android.bluetooth.BluetoothManager
-import android.bluetooth.le.ScanResult
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.wearos.ancsbridge.BuildConfig
 import com.wearos.ancsbridge.ams.AmsMediaSession
 import com.wearos.ancsbridge.ancs.AncsService
-import com.wearos.ancsbridge.ble.AncsAdvertiser
 import com.wearos.ancsbridge.ble.BleConnectionManager
 import com.wearos.ancsbridge.ble.BleScanner
-import com.wearos.ancsbridge.ble.ReconnectMode
+import com.wearos.ancsbridge.R
 import com.wearos.ancsbridge.model.ConnectionState
+import com.wearos.ancsbridge.model.PairingState
+import com.wearos.ancsbridge.ble.ReconnectMode
+import com.wearos.ancsbridge.phone.PhoneFeatures
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -26,37 +26,33 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
-@SuppressLint("MissingPermission")
 class MainViewModel(application: Application) : AndroidViewModel(application) {
-
-    private companion object {
-        // Long enough to walk through iPhone Settings -> Bluetooth
-        const val PAIRING_WINDOW_MS = 120_000L
-    }
-
     private val scanner = BleScanner(application)
-    private val advertiser = AncsAdvertiser(application)
 
     private val _isScanning = MutableStateFlow(false)
     val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
 
     // Observe the service's shared connection state directly
     val connectionState: StateFlow<ConnectionState> = AncsService.sharedConnectionState
+    internal val pairingState = AncsService.pairingState
+    internal val paused = AncsService.paused
+    internal val hasSavedIPhone = AncsService.hasSavedPeer
 
     private val _scanStatus = MutableStateFlow("")
     val scanStatus: StateFlow<String> = _scanStatus.asStateFlow()
 
     private var scanJob: Job? = null
+    private var pairingRequested = false
 
-    val isBluetoothEnabled: Boolean get() = scanner.isBluetoothEnabled
-
-    private val discoveredAppleDevices = mutableMapOf<String, ScanResult>()
+    init {
+        AncsService.readPeerState(application)
+    }
 
     /**
      * Scan for the iOS companion for up to 10 seconds and connect to the first match.
      */
     fun scanAndConnect() {
-        if (_isScanning.value) return
+        if (!BuildConfig.LEGACY_COMPANION || _isScanning.value) return
         _isScanning.value = true
         _scanStatus.value = "Looking for WearBridge app..."
         scanJob = viewModelScope.launch {
@@ -67,71 +63,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _isScanning.value = false
                     return@launch
                 }
-                val name = result.device.name ?: result.device.address
-                Log.i("MainViewModel", "Found companion: $name rssi=${result.rssi}")
+                Log.i("MainViewModel", "Found companion")
                 _scanStatus.value = "Found iPhone! Connecting..."
-                ReconnectMode.set(getApplication(), ReconnectMode.AUTO_CONNECT)
-                connectToDevice(result.device.address)
+                startBridge(AncsService.ACTION_CONNECT, result.device.address)
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Exception) {
-                _scanStatus.value = "Scan error: ${e.message}"
+            } catch (_: Exception) {
+                _scanStatus.value = getApplication<Application>().getString(R.string.pair_failed)
+            } finally {
                 _isScanning.value = false
             }
         }
     }
 
-    /**
-     * Pair with no companion app on the iPhone: the watch advertises as an ANCS accessory
-     * (service solicitation), the user taps it in iPhone Settings -> Bluetooth, and the iPhone
-     * connects to the watch. AncsService then attaches as GATT client, bonds and subscribes.
-     * From then on the iPhone does the reconnecting ([ReconnectMode.ADVERTISE]).
-     */
     fun pairWithoutApp() {
-        if (_isScanning.value) return
-        _isScanning.value = true
-        _scanStatus.value = "On iPhone: Settings →\nBluetooth → tap\n\"${advertiser.advertisedName}\""
-
-        scanJob = viewModelScope.launch {
-            try {
-                val device = withTimeoutOrNull(PAIRING_WINDOW_MS) { advertiser.advertise().first() }
-                if (device == null) {
-                    stopScan()
-                    _scanStatus.value = "iPhone didn't connect.\nTap Pair Without App\nto try again."
-                    return@launch
-                }
-                Log.i("MainViewModel", "iPhone linked in: ${device.address}")
-                _scanStatus.value = "iPhone connected!\nAccept the pairing\nrequest on it."
-                ReconnectMode.set(getApplication(), ReconnectMode.ADVERTISE)
-                connectToDevice(device.address)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                _scanStatus.value = "Advertising error: ${e.message}"
-                _isScanning.value = false
-            }
-        }
+        _scanStatus.value = ""
+        pairingRequested = true
+        startBridge(AncsService.ACTION_PAIR)
     }
 
     fun showPairWithoutAppPermissionDenied() {
-        _scanStatus.value = "Nearby devices permission is needed\nfor pairing without the app."
-    }
-
-    private fun connectToBestDevice() {
-        if (discoveredAppleDevices.isEmpty()) {
-            _scanStatus.value = "No Apple devices found"
-            return
-        }
-
-        // Pick the device with the strongest signal
-        val best = discoveredAppleDevices.values
-            .sortedByDescending { it.rssi }
-            .first()
-
-        val name = best.device.name ?: best.device.address
-        Log.i("MainViewModel", "Connecting to best Apple device: $name rssi=${best.rssi}")
-        _scanStatus.value = "Connecting to $name..."
-        connectToDevice(best.device.address)
+        _scanStatus.value = getApplication<Application>().getString(R.string.pair_permissions_required)
     }
 
     fun stopScan() {
@@ -140,67 +92,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _isScanning.value = false
     }
 
-    fun connectToDevice(address: String) {
+    fun confirmPairing() = startBridge(AncsService.ACTION_CONFIRM_PAIRING)
+
+    fun cancelPairing() {
         stopScan()
-
+        _scanStatus.value = ""
         val context = getApplication<Application>()
-        val intent = Intent(context, AncsService::class.java).apply {
-            action = AncsService.ACTION_CONNECT
-            putExtra(AncsService.EXTRA_DEVICE_ADDRESS, address)
+        if (AncsService.canStart(context) && (pairingRequested || pairingState.value !is PairingState.Idle)) {
+            context.startService(Intent(context, AncsService::class.java).setAction(AncsService.ACTION_CANCEL_PAIRING))
         }
+        pairingRequested = false
+    }
+
+    fun startService() = startBridge(AncsService.ACTION_START)
+
+    fun reconnect() = startBridge(AncsService.ACTION_RECONNECT)
+
+    fun disconnect() = startBridge(AncsService.ACTION_DISCONNECT)
+
+    fun forget() {
+        val context = getApplication<Application>()
+        if (AncsService.canStart(context)) {
+            startBridge(AncsService.ACTION_FORGET)
+        } else {
+            BleConnectionManager.forgetIPhone(context)
+            ReconnectMode.setPaused(context, false)
+            PhoneFeatures.clearSelection(context)
+            AncsService.readPeerState(context)
+        }
+    }
+
+    private fun startBridge(action: String, address: String? = null) {
+        val context = getApplication<Application>()
+        if (!AncsService.canStart(context)) return
+        val intent = Intent(context, AncsService::class.java).setAction(action)
+        if (address != null) intent.putExtra(AncsService.EXTRA_DEVICE_ADDRESS, address)
         context.startForegroundService(intent)
-    }
-
-    /**
-     * Connect directly to a device by its Bluetooth MAC address.
-     * Used when we know the iPhone's classic BT address from Settings.
-     */
-    fun connectByAddress(address: String) {
-        val context = getApplication<Application>()
-        val intent = Intent(context, AncsService::class.java).apply {
-            action = AncsService.ACTION_CONNECT
-            putExtra(AncsService.EXTRA_DEVICE_ADDRESS, address)
-        }
-        context.startForegroundService(intent)
-    }
-
-    fun startService() {
-        val context = getApplication<Application>()
-        val intent = Intent(context, AncsService::class.java).apply {
-            action = AncsService.ACTION_START
-        }
-        context.startForegroundService(intent)
-    }
-
-    fun stopService() {
-        val context = getApplication<Application>()
-        val intent = Intent(context, AncsService::class.java).apply {
-            action = AncsService.ACTION_STOP
-        }
-        context.startService(intent)
-    }
-
-    fun disconnect() {
-        val context = getApplication<Application>()
-        val intent = Intent(context, AncsService::class.java).apply {
-            action = AncsService.ACTION_DISCONNECT
-        }
-        context.startService(intent)
-    }
-
-    fun hasBondedIPhone(): Boolean {
-        val context = getApplication<Application>()
-        if (BleConnectionManager.savedIPhone(context) != null) return true
-        val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-        val adapter = manager.adapter ?: return false
-        return adapter.bondedDevices.any { device ->
-            val name = device.name ?: ""
-            name.contains("iPhone", ignoreCase = true) ||
-                name.contains("AncsBrid", ignoreCase = true) ||
-                name.contains("AncsBridge", ignoreCase = true) ||
-                name.contains("WearBridge", ignoreCase = true) ||
-                name.contains("WearBrid", ignoreCase = true)
-        }
     }
 
     /**
@@ -226,7 +153,5 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         super.onCleared()
         stopScan()
-        // The GATT server holds the iPhone's incoming link until AncsService attaches
-        advertiser.close()
     }
 }

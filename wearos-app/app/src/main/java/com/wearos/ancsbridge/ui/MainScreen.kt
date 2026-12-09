@@ -1,6 +1,8 @@
 package com.wearos.ancsbridge.ui
 
 import android.annotation.SuppressLint
+import android.os.SystemClock
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -15,14 +17,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
@@ -41,13 +45,17 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
 import androidx.wear.compose.material3.Icon
 import com.wearos.ancsbridge.model.ConnectionState
+import com.wearos.ancsbridge.model.PairingState
 import com.wearos.ancsbridge.phone.PhoneFeaturesActivity
+import com.wearos.ancsbridge.BuildConfig
+import com.wearos.ancsbridge.R
 import com.wearos.ancsbridge.viewmodel.MainViewModel
+import kotlinx.coroutines.delay
 
 @SuppressLint("MissingPermission")
 @Composable
-fun MainScreen(viewModel: MainViewModel, onPairWithoutApp: () -> Unit) {
-    var showPairScreen by remember { mutableStateOf(false) }
+fun MainScreen(viewModel: MainViewModel, onPairWithoutApp: () -> Unit, onReconnect: () -> Unit) {
+    var showPairScreen by rememberSaveable { mutableStateOf(false) }
 
     if (showPairScreen) {
         PairNewDeviceScreen(
@@ -58,15 +66,19 @@ fun MainScreen(viewModel: MainViewModel, onPairWithoutApp: () -> Unit) {
     } else {
         HomeScreen(
             viewModel = viewModel,
-            onPairNewDevice = { showPairScreen = true }
+            onPairNewDevice = { showPairScreen = true },
+            onReconnect = onReconnect
         )
     }
 }
 
 @SuppressLint("MissingPermission")
 @Composable
-fun HomeScreen(viewModel: MainViewModel, onPairNewDevice: () -> Unit) {
+fun HomeScreen(viewModel: MainViewModel, onPairNewDevice: () -> Unit, onReconnect: () -> Unit) {
     val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
+    val paused by viewModel.paused.collectAsStateWithLifecycle()
+    val hasSavedIPhone by viewModel.hasSavedIPhone.collectAsStateWithLifecycle()
+    var confirmForget by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
 
     ScalingLazyColumn(
@@ -150,18 +162,6 @@ fun HomeScreen(viewModel: MainViewModel, onPairNewDevice: () -> Unit) {
 
                 item { Spacer(modifier = Modifier.height(4.dp)) }
 
-                // Disconnect
-                item {
-                    Button(
-                        onClick = { viewModel.disconnect() },
-                        modifier = Modifier.fillMaxWidth(0.9f),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Color(0xFFEF4444)
-                        )
-                    ) {
-                        Text("Disconnect", fontSize = 12.sp, color = Color.White)
-                    }
-                }
             }
 
             is ConnectionState.Connecting, is ConnectionState.Bonding -> {
@@ -190,7 +190,7 @@ fun HomeScreen(viewModel: MainViewModel, onPairNewDevice: () -> Unit) {
             else -> {
                 // Idle / Disconnected / Error — show reconnect or pair
 
-                if (connectionState is ConnectionState.NotificationsUnavailable || viewModel.hasBondedIPhone()) {
+                if (connectionState is ConnectionState.NotificationsUnavailable || hasSavedIPhone) {
                     // Has a bonded device — show reconnecting state
                     item {
                         Column(
@@ -205,7 +205,7 @@ fun HomeScreen(viewModel: MainViewModel, onPairNewDevice: () -> Unit) {
                             )
                             Spacer(modifier = Modifier.height(8.dp))
                             Text(
-                                when (val state = connectionState) {
+                                if (paused) stringResource(R.string.connection_paused) else when (val state = connectionState) {
                                     is ConnectionState.Error -> state.message
                                     ConnectionState.NotificationsUnavailable -> "Paired · notifications unavailable"
                                     else -> "iPhone not in range"
@@ -226,10 +226,10 @@ fun HomeScreen(viewModel: MainViewModel, onPairNewDevice: () -> Unit) {
 
                     item {
                         Button(
-                            onClick = { viewModel.startService() },
+                            onClick = onReconnect,
                             modifier = Modifier.fillMaxWidth(0.9f)
                         ) {
-                            Text("Reconnect", fontSize = 12.sp)
+                            Text(stringResource(if (paused) R.string.resume else R.string.reconnect), fontSize = 12.sp)
                         }
                     }
 
@@ -268,7 +268,7 @@ fun HomeScreen(viewModel: MainViewModel, onPairNewDevice: () -> Unit) {
                     Button(
                         onClick = onPairNewDevice,
                         modifier = Modifier.fillMaxWidth(0.9f),
-                        colors = if (viewModel.hasBondedIPhone())
+                        colors = if (hasSavedIPhone)
                             ButtonDefaults.buttonColors(containerColor = Color(0xFF374151))
                         else ButtonDefaults.buttonColors()
                     ) {
@@ -279,10 +279,40 @@ fun HomeScreen(viewModel: MainViewModel, onPairNewDevice: () -> Unit) {
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Pair New Device", fontSize = 12.sp)
+                            Text(stringResource(R.string.pair_iphone), fontSize = 12.sp)
                         }
                     }
                 }
+            }
+        }
+        if (hasSavedIPhone) {
+            if (!paused) item {
+                Button(
+                    onClick = viewModel::disconnect,
+                    modifier = Modifier.fillMaxWidth(0.9f),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444))
+                ) {
+                    Text(stringResource(R.string.pause), fontSize = 12.sp, color = Color.White)
+                }
+            }
+            if (confirmForget) item {
+                Text(stringResource(R.string.forget_iphone_help), textAlign = TextAlign.Center)
+            }
+            item {
+                Button(onClick = {
+                    if (confirmForget) viewModel.forget()
+                    confirmForget = !confirmForget
+                }) {
+                    Text(stringResource(if (confirmForget) R.string.confirm_forget else R.string.forget_iphone))
+                }
+            }
+            if (confirmForget) item {
+                Button(onClick = { confirmForget = false }) { Text(stringResource(R.string.cancel)) }
+            }
+        }
+        item {
+            Button(onClick = { context.startActivity(android.content.Intent(context, BridgeSettingsActivity::class.java)) }) {
+                Text(stringResource(R.string.settings))
             }
         }
         item {
@@ -301,17 +331,17 @@ fun PairNewDeviceScreen(
     onPairWithoutApp: () -> Unit
 ) {
     val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
+    val pairingState by viewModel.pairingState.collectAsStateWithLifecycle()
     val isScanning by viewModel.isScanning.collectAsStateWithLifecycle()
     val scanStatus by viewModel.scanStatus.collectAsStateWithLifecycle()
 
-    DisposableEffect(viewModel) {
-        onDispose(viewModel::stopScan)
+    BackHandler {
+        viewModel.cancelPairing()
+        onDismiss()
     }
 
-    // Auto-dismiss when connected
-    if (connectionState is ConnectionState.Connected) {
-        onDismiss()
-        return
+    LaunchedEffect(connectionState) {
+        if (connectionState is ConnectionState.Connected) onDismiss()
     }
 
     ScalingLazyColumn(
@@ -320,7 +350,7 @@ fun PairNewDeviceScreen(
     ) {
         item {
             ListHeader {
-                Text("Pair New Device")
+                Text(stringResource(R.string.pair_iphone))
             }
         }
 
@@ -331,7 +361,7 @@ fun PairNewDeviceScreen(
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
             ) {
                 Text(
-                    "Open the WearBridge app on your iPhone, or pair without it from iPhone Settings → Bluetooth",
+                    stringResource(R.string.pair_intro),
                     textAlign = TextAlign.Center,
                     fontSize = 12.sp,
                     color = Color(0xFF9CA3AF)
@@ -339,18 +369,32 @@ fun PairNewDeviceScreen(
             }
         }
 
-        if (connectionState is ConnectionState.NotificationsUnavailable) {
-            item {
-                Text(
-                    ConnectionState.NotificationsUnavailable.HELP,
-                    textAlign = TextAlign.Center,
-                    fontSize = 12.sp,
-                    modifier = Modifier.padding(horizontal = 12.dp)
-                )
+        when (val pairing = pairingState) {
+            is PairingState.Waiting -> item {
+                var secondsLeft by remember(pairing) { mutableStateOf(0L) }
+                LaunchedEffect(pairing) {
+                    do {
+                        secondsLeft = ((pairing.expiresAt - SystemClock.elapsedRealtime() + 999) / 1000).coerceAtLeast(0)
+                        if (secondsLeft > 0) delay(1000)
+                    } while (secondsLeft > 0)
+                }
+                Text(stringResource(R.string.pair_waiting, pairing.watchName, secondsLeft), textAlign = TextAlign.Center)
             }
-            item {
-                Button(onClick = { viewModel.startService() }) { Text("Reconnect") }
+            is PairingState.Confirm -> {
+                item {
+                    Text(
+                        stringResource(R.string.pair_confirm_device, pairing.deviceName ?: stringResource(R.string.pair_unknown_device)),
+                        textAlign = TextAlign.Center
+                    )
+                }
+                item {
+                    Button(onClick = viewModel::confirmPairing) { Text(stringResource(R.string.pair_confirm)) }
+                }
             }
+            is PairingState.Failed -> item {
+                Text(stringResource(pairing.message), textAlign = TextAlign.Center)
+            }
+            else -> Unit
         }
 
         // Scanning state
@@ -381,7 +425,7 @@ fun PairNewDeviceScreen(
                         CircularProgressIndicator(modifier = Modifier.size(24.dp))
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
-                            "Accept the pairing dialog on your iPhone",
+                            stringResource(R.string.pair_notification_permission),
                             textAlign = TextAlign.Center,
                             fontSize = 13.sp
                         )
@@ -390,33 +434,24 @@ fun PairNewDeviceScreen(
             }
 
             else -> {
-                // Scan button
-                item {
-                    Button(
-                        onClick = {
-                            if (isScanning) viewModel.stopScan()
-                            else viewModel.scanAndConnect()
-                        },
-                        modifier = Modifier.fillMaxWidth(0.9f)
-                    ) {
-                        Text(
-                            if (isScanning) "Stop Scanning" else "Start Scanning",
-                            fontSize = 12.sp
-                        )
-                    }
-                }
-
                 // No companion app: the watch advertises and the iPhone pairs from Settings
-                if (!isScanning) {
+                if (!isScanning && (pairingState is PairingState.Idle || pairingState is PairingState.Failed)) {
                     item {
                         Button(
                             onClick = onPairWithoutApp,
-                            modifier = Modifier.fillMaxWidth(0.9f),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = Color(0xFF374151)
-                            )
+                            modifier = Modifier.fillMaxWidth(0.9f)
                         ) {
-                            Text("Pair Without App", fontSize = 12.sp)
+                            Text(stringResource(R.string.pair_without_app), fontSize = 12.sp)
+                        }
+                    }
+                }
+
+                if (BuildConfig.LEGACY_COMPANION && !isScanning &&
+                    (pairingState is PairingState.Idle || pairingState is PairingState.Failed)
+                ) {
+                    item {
+                        Button(onClick = viewModel::scanAndConnect, modifier = Modifier.fillMaxWidth(0.9f)) {
+                            Text("Scan for iOS companion", fontSize = 12.sp)
                         }
                     }
                 }
@@ -446,13 +481,18 @@ fun PairNewDeviceScreen(
             }
         }
 
+        item {
+            Text(stringResource(R.string.pair_fallback), textAlign = TextAlign.Center, fontSize = 11.sp,
+                modifier = Modifier.padding(horizontal = 12.dp))
+        }
+
         item { Spacer(modifier = Modifier.height(8.dp)) }
 
         // Back button
         item {
             Button(
                 onClick = {
-                    viewModel.stopScan()
+                    viewModel.cancelPairing()
                     onDismiss()
                 },
                 modifier = Modifier.fillMaxWidth(0.9f),
@@ -467,7 +507,9 @@ fun PairNewDeviceScreen(
                         modifier = Modifier.size(16.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Back", fontSize = 12.sp)
+                    val active = isScanning || pairingState is PairingState.Waiting ||
+                        pairingState is PairingState.Confirm || pairingState is PairingState.Connecting
+                    Text(stringResource(if (active) R.string.cancel else R.string.pair_back), fontSize = 12.sp)
                 }
             }
         }

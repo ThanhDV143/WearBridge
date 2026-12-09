@@ -15,6 +15,8 @@ object AmsConstants {
 
     /** Writable + notifiable. Write [EntityID, AttributeID...] to register; notifies attribute changes. */
     val ENTITY_UPDATE_UUID: UUID = UUID.fromString("2F7CABCE-808D-411F-9A0C-BB92BA96C102")
+    val ENTITY_ATTRIBUTE_UUID: UUID = UUID.fromString("C6B2F38C-23AB-46D8-A6AB-A3A870BBD5D7")
+    const val ENTITY_UPDATE_TRUNCATED = 1
 
     // RemoteCommandID
     const val CMD_PLAY = 0

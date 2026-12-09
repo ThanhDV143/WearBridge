@@ -36,6 +36,32 @@ class RedeliveryFilterTest {
     }
 
     @Test
+    fun `identical chat messages from the same second are independent`() {
+        val filter = RedeliveryFilter()
+        val first = notification(uid = 1).copy(appIdentifier = "com.example.chat", categoryId = 4)
+
+        assertFalse(filter.isRedelivery(first))
+        assertFalse(filter.isRedelivery(first.copy(uid = 2)))
+    }
+
+    @Test
+    fun `forgetting a peer discards its missed call fingerprints`() {
+        val filter = RedeliveryFilter()
+        assertFalse(filter.isRedelivery(notification(uid = 1)))
+        filter.clear()
+        assertFalse(filter.isRedelivery(notification(uid = 2)))
+    }
+
+    @Test
+    fun `missed-call fingerprints expire after one day`() {
+        var now = 0L
+        val filter = RedeliveryFilter(now = { now })
+        assertFalse(filter.isRedelivery(notification(uid = 1)))
+        now = 86_400_000L
+        assertFalse(filter.isRedelivery(notification(uid = 2)))
+    }
+
+    @Test
     fun `a later notification with the same text is not a redelivery`() {
         val filter = RedeliveryFilter()
         filter.isRedelivery(notification(uid = 1, date = "20261203T145000"))

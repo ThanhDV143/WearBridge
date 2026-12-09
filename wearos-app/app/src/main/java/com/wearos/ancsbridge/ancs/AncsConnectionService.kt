@@ -80,7 +80,8 @@ class AncsConnectionService : ConnectionService() {
             context: Context,
             notificationUid: Long,
             callerName: String,
-            appName: String
+            appName: String,
+            session: String
         ) {
             if (!isTelecomSupported(context)) return
             val handle = getPhoneAccountHandle(context)
@@ -88,6 +89,7 @@ class AncsConnectionService : ConnectionService() {
                 putLong(EXTRA_NOTIFICATION_UID, notificationUid)
                 putString(EXTRA_CALLER_NAME, callerName)
                 putString(EXTRA_APP_NAME, appName)
+                putString(NotificationActionReceiver.EXTRA_SESSION, session)
             }
 
             val telecomManager = context.getSystemService(TelecomManager::class.java)
@@ -97,7 +99,7 @@ class AncsConnectionService : ConnectionService() {
                 Log.i(TAG, "Reported incoming call to Telecom: uid=$notificationUid")
             } catch (e: Exception) {
                 pendingCalls.onReportFailed()
-                Log.e(TAG, "Failed to report incoming call to Telecom: ${e.message}")
+                Log.e(TAG, "Failed to report incoming call to Telecom: ${e.javaClass.simpleName}")
             }
         }
 
@@ -118,6 +120,7 @@ class AncsConnectionService : ConnectionService() {
         request: ConnectionRequest?
     ): Connection {
         val extras = request?.extras ?: Bundle()
+        val session = extras.getString(NotificationActionReceiver.EXTRA_SESSION) ?: return Connection.createCanceledConnection()
         val uid = extras.getLong(EXTRA_NOTIFICATION_UID, -1)
         val callerName = extras.getString(EXTRA_CALLER_NAME, "Incoming Call")
         val appName = extras.getString(EXTRA_APP_NAME, "Phone")
@@ -136,6 +139,7 @@ class AncsConnectionService : ConnectionService() {
                 val intent = Intent(this, AncsService::class.java).apply {
                     action = AncsService.ACTION_PERFORM_NOTIFICATION_ACTION
                     putExtra(NotificationActionReceiver.EXTRA_NOTIFICATION_UID, answerUid)
+                    putExtra(NotificationActionReceiver.EXTRA_SESSION, session)
                     putExtra(AncsService.EXTRA_ACTION_ID, com.wearos.ancsbridge.ble.AncsConstants.ACTION_POSITIVE)
                 }
                 startService(intent)
@@ -146,6 +150,7 @@ class AncsConnectionService : ConnectionService() {
                 val intent = Intent(this, AncsService::class.java).apply {
                     action = AncsService.ACTION_PERFORM_NOTIFICATION_ACTION
                     putExtra(NotificationActionReceiver.EXTRA_NOTIFICATION_UID, rejectUid)
+                    putExtra(NotificationActionReceiver.EXTRA_SESSION, session)
                     putExtra(AncsService.EXTRA_ACTION_ID, com.wearos.ancsbridge.ble.AncsConstants.ACTION_NEGATIVE)
                 }
                 startService(intent)

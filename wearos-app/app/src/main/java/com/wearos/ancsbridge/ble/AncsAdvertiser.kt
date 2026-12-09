@@ -24,7 +24,7 @@ import kotlinx.coroutines.flow.callbackFlow
  *
  * The GATT server only exists to hold the iPhone's incoming link and report it. It stays
  * open after advertising stops so the link survives until AncsService attaches its GATT
- * client; call [close] when the pairing screen goes away.
+ * client; the service closes it after attachment or cancellation.
  */
 @SuppressLint("MissingPermission")
 class AncsAdvertiser(private val context: Context) {
@@ -55,7 +55,7 @@ class AncsAdvertiser(private val context: Context) {
         gattServer?.close()
         gattServer = bluetoothManager.openGattServer(context, object : BluetoothGattServerCallback() {
             override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
-                Log.i(TAG, "Incoming link ${device.address} status=$status newState=$newState")
+                Log.i(TAG, "Incoming link status=$status newState=$newState")
                 if (status == BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_CONNECTED) {
                     trySend(device)
                 }
@@ -68,7 +68,7 @@ class AncsAdvertiser(private val context: Context) {
 
         val callback = object : AdvertiseCallback() {
             override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
-                Log.i(TAG, "Advertising as '$advertisedName' with ANCS solicitation")
+                Log.i(TAG, "Advertising ANCS solicitation")
             }
 
             override fun onStartFailure(errorCode: Int) {
@@ -102,12 +102,27 @@ class AncsAdvertiser(private val context: Context) {
 
         awaitClose {
             Log.d(TAG, "Stopping advertising")
-            advertiser.stopAdvertising(callback)
+            try {
+                advertiser.stopAdvertising(callback)
+            } catch (_: SecurityException) {
+                Log.w(TAG, "Advertising permission revoked")
+            }
         }
     }
 
     fun close() {
-        gattServer?.close()
+        try {
+            gattServer?.close()
+        } catch (_: SecurityException) {
+            Log.w(TAG, "Nearby devices permission revoked")
+        }
         gattServer = null
     }
+
+    fun reject(device: BluetoothDevice) {
+        gattServer?.cancelConnection(device)
+    }
+
+    fun isLinked(device: BluetoothDevice): Boolean =
+        bluetoothManager.getConnectionState(device, BluetoothProfile.GATT_SERVER) == BluetoothProfile.STATE_CONNECTED
 }

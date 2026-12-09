@@ -22,18 +22,17 @@ iPhone (iOS 26)                       Wear OS Watch
 
 - **Real-time notification mirroring** — messages, emails, calls, calendar alerts, and more
 - **75+ app icon mappings** — WhatsApp, Slack, Gmail, Instagram, Telegram, Discord, and many more show their own icons (Material Design, 25% padded for Wear OS)
-- **Incoming call overlay** — integrated with Android Telecom framework (ConnectionService) for system-level call UI that shows over charging screen and lock screen, with Answer, Decline, and Quick Reply
-- **WhatsApp/FaceTime call detection** — detects VoIP calls via message content heuristics
-- **Smart notification filtering** — skips pre-existing notifications on reconnect, 60-second grace period to avoid vibration storms
+- **Incoming call overlay** — offers Answer on iPhone or Decline when iOS supplies the corresponding ANCS action. VoIP alerts outside the incoming call category require call wording and an explicit Answer action.
+- **Notification filtering** — skips pre-existing notifications and repeated iPhone Phone app missed-call alerts. Separate chat notifications keep their own ANCS UIDs.
 - **Heads-up overlays** — PRIORITY_HIGH + IMPORTANCE_HIGH channels for reliable notification popups
 - **Music control** — the iPhone's playback is mirrored over Apple Media Service (AMS) as a Media3 session, so the watch's system media controls show the track and drive play/pause, next/previous and volume. No companion app needed
-- **Auto-reconnection** — exponential backoff with `autoConnect` for bonded devices
-- **Boot persistence** — service auto-starts on watch reboot
-- **Haptic feedback** — category-aware vibration patterns via direct Vibrator API (50ms for messages, double-tap for calls)
+- **Auto-reconnection** — advertises for the saved iPhone after no-app pairing, including best-effort recovery after reboot. Pause persists across reboot.
+- **Watch notification rules** — filter by category or app, hide previews, or choose silent or vibration-only delivery
 - **No cloud dependency** — everything runs over local BLE
-- **iOS companion app** — single-screen status UI with auto-detection of connected watches, "How it Works" explainer, and iOS 26 icon theming
 
-## Tested Hardware
+Bluetooth call audio and SMS over Classic Bluetooth are prototypes. See the [capability matrix](docs/no-companion/CAPABILITIES.md) for device verification status.
+
+## Upstream Hardware Reports
 
 | Device | Role |
 |--------|------|
@@ -42,11 +41,13 @@ iPhone (iOS 26)                       Wear OS Watch
 | Samsung Galaxy Watch (Wear OS) | Secondary — same APK |
 | OnePlus Watch 2 (Wear OS 5) | Community-tested ([#1](https://github.com/k97/WearBridge/issues/1)). No Telecom on this watch, so calls use the app's own call screen |
 
+The Galaxy Watch6 Classic LTE, iPhone 16 Pro and Galaxy S22 Ultra setup is pending device testing. [Acceptance matrix](docs/no-companion/TEST-MATRIX.md)
+
 ## How It Works
 
 ANCS is a system-level BLE service built into iOS. Any bonded BLE accessory can subscribe to iPhone notifications without needing an iOS app. The watch acts as a BLE central device and GATT client:
 
-1. Watch scans and bonds with iPhone
+1. Watch advertises for pairing and bonds to the confirmed iPhone
 2. Subscribes to ANCS characteristics (Data Source, then Notification Source)
 3. Receives 8-byte notification events in real-time
 4. Fetches notification attributes (title, message, app ID) via Control Point
@@ -89,7 +90,7 @@ Needs JDK 17 and the Android SDK (platform 35).
 
 ```bash
 cd wearos-app
-./gradlew testDebugUnitTest assembleDebug
+./gradlew testDebugUnitTest assembleDebug assembleRelease
 ```
 
 Install on watch via ADB:
@@ -98,28 +99,21 @@ Install on watch via ADB:
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-### iOS Companion App (Optional)
+### Legacy iOS Companion
 
-Open `ios-app/AncsBridge.xcodeproj` in Xcode and build. The companion app provides pairing status UI but is **not required** — ANCS works without it once the watch is bonded.
+For legacy development, build the Wear OS APK with `./gradlew assembleDebug '-Pwearbridge.legacyCompanion=true'` (`.\gradlew.bat` in PowerShell) and open `ios-app/AncsBridge.xcodeproj` in Xcode. That build enables the legacy companion scan, Shortcut Quick Reply and optional App replies.
 
 ## Setup
 
-1. Install the APK on your Wear OS watch
-2. Open the app and tap **Scan**
-3. Select your iPhone from the device list
-4. Accept the Bluetooth pairing dialog on the iPhone
-5. Notifications will start mirroring automatically
+1. Install WearBridge on the watch. Keep its existing Android pairing.
+2. Open WearBridge on the watch, grant Nearby devices and Notifications, and choose **Pair iPhone → Pair Without App**.
+3. **N0 (system Settings)**. During the two-minute pairing window, choose the watch in **iPhone Settings → Bluetooth** if it appears.
+4. **N1 (one-time BLE tool)**. If the watch is missing in Settings, use nRF Connect on the iPhone to scan and connect to the watch while the pairing window is open. Close the tool after pairing.
+5. Confirm the incoming device on the watch, accept the iPhone pairing prompt if shown, and enable **Share System Notifications** under **iPhone Settings → Bluetooth → ⓘ** next to the watch if available.
 
-### Pairing without the companion app
+Use **Pause** to stop WearBridge reconnects and **Resume** to enable them again. **Forget iPhone** clears WearBridge's saved iPhone and Classic selection. System Bluetooth pairings stay in place. For Classic Bluetooth experiments, confirm the iPhone separately under **iPhone features → Paired iPhone** after ANCS setup.
 
-On the watch's **Pair New Device** screen, tap **Pair Without App**. For 2 minutes the watch advertises as an ANCS accessory:
-
-1. On the iPhone, open **Settings → Bluetooth** and tap the watch's Bluetooth name. **On iOS 26 the watch isn't listed there**: instead, open any BLE app on the iPhone (for example nRF Connect), find the watch in its scan (it solicits Apple Notification Center Service) and tap **Connect**. You only need the app this once.
-2. Accept the pairing request, and allow notifications if asked (**ⓘ → Share System Notifications** must be on)
-
-If the watch is already paired with the iPhone as a regular Bluetooth device (listed under its full watch name), forget it on the iPhone first: while that link is up, the iPhone hides the watch's advertisement.
-
-A watch paired this way doesn't reconnect with `autoConnect`, which some iPhones never accept. Instead it advertises while disconnected, and the iPhone reconnects to it by itself. Pairing through the companion app again switches back to `autoConnect`. Tested on a OnePlus Watch 2 (Wear OS 5).
+In **Settings**, configure categories, previews, per-app behavior, session history and the iPhone media controls. **Export diagnostics** saves profile status and counters on the watch. For Bluetooth call, phonebook or SMS experiments and the diagnostics file path, see the [profile test instructions](docs/no-companion/PROFILE-RESEARCH.md).
 
 ## Supported Apps
 
@@ -131,15 +125,7 @@ Unknown apps fall back to category-based icons (phone for calls, envelope for em
 
 ## Roadmap
 
-- [x] **Incoming Call Overlay** — Telecom ConnectionService integration for system-level call UI
-- [x] **Quick Reply UI** — 3 preset messages on decline (UI ready, BLE transport pending)
-- [x] **Vibration Tuning** — Category-aware haptics via direct Vibrator API (50ms messages, double-tap calls)
-- [x] **Notification Icons** — 37 padded Material Design icons + Lucide call icons
-- [x] **WhatsApp Call Detection** — Heuristic detection of VoIP calls from WhatsApp/FaceTime
-- [x] **Quick Reply BLE Transport** — Decline-with-message text sent to the iOS companion over a custom BLE characteristic
-- [ ] **App Icon Support** — Expand to full-color Play Store PNGs as `largeIcon`
-- [ ] **Multi-Device Pairing** — Support switching between multiple Wear OS watches
-- [ ] **Health Data Bridge** — Transfer Wear OS health/fitness data to iPhone via BLE + HealthKit
+Follow the [no-companion milestone status](docs/no-companion/STATUS.md) for implementation and test results. The [release readiness record](docs/no-companion/RELEASE-READINESS.md) tracks the internal build and device acceptance gates.
 
 ## Contributing
 

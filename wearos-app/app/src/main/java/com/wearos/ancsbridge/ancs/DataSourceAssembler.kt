@@ -120,6 +120,10 @@ class DataSourceAssembler {
                 offset++
 
                 currentAttrLength = readUInt16LE(bytes, offset)
+                if (currentAttrId != expectedAttributes[currentAttrIndex] || currentAttrLength > 4096) {
+                    reset()
+                    return null
+                }
                 offset += 2
                 currentAttrBytesRead = 0
                 currentAttrData.reset()

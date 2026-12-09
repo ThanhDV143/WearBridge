@@ -12,7 +12,7 @@
 
 ## BLE Connection Flow
 
-1. Watch scans → finds iPhone (or uses bonded device)
+1. Watch advertises ANCS solicitation and the user confirms the incoming iPhone. Reconnect uses the saved peer.
 2. `connectGatt()` → `onConnectionStateChange(CONNECTED)`
 3. `requestMtu(512)` → `onMtuChanged` → `discoverServices()`
 4. ANCS not visible (not bonded) → `createBond()` → iOS pairing dialog
@@ -24,10 +24,10 @@
 
 - `autoConnect=true` in `connectGatt()` for bonded devices (chipset whitelist, battery efficient)
 - **`ReconnectMode`** (SharedPreferences `wearbridge`/`reconnect_mode`) is set by the pairing path: companion-app pairing → `AUTO_CONNECT` (default, everything below); **Pair Without App** → `ADVERTISE`
-- `ADVERTISE` mode: `AncsAdvertiser` advertises ANCS service solicitation (name in the scan response) while Disconnected/Error, restarted every 60 s; a bonded iPhone linking into its GATT server gets `connect(autoReconnect = false)`. `scheduleReconnect()` and `onBluetoothOn()` do nothing in this mode. User Disconnect stops advertising (`isUserDisconnected`) until the app reopens or Reconnect is tapped
+- `ADVERTISE` mode advertises ANCS solicitation in balanced mode while waiting for the saved bonded peer. It refreshes every 60 seconds. The saved iPhone linking into the GATT server gets `connect(autoReconnect = false)`. The service handles advertising after Bluetooth comes back on.
 - Exponential backoff: 3s → 6s → 12s → 30s cap
-- `START_STICKY` service + `BootReceiver` for persistence
-- `getBondedIPhone()` matches device names containing "iPhone", "AncsBrid", "AncsBridge", "WearBrid", "WearBridge"
+- `START_STICKY` service and best-effort boot recovery respect persisted Pause. Resume is explicit. Forget clears the app's saved peer and Classic selection.
+- `getBondedIPhone()` requires a match to the saved peer address from a prior bonded ANCS session.
 - GAP Device Name characteristic (0x2A00) read after ANCS connects for real iPhone name
 - GATT callbacks run on the main thread (`connectGatt` with a main-looper `Handler`), like the coroutines sharing the connection state
 - Bluetooth turned back on → immediate reconnect (`ACTION_STATE_CHANGED`); a failed service discovery or ANCS CCCD write drops the link so the normal reconnect starts over; bond events for other devices are ignored
@@ -36,7 +36,7 @@
 ## Silent/Pre-existing Notification Handling
 
 - Pre-existing notifications (`EVENT_FLAG_PRE_EXISTING`) are skipped at NS event level — no GATT writes, no haptics
-- 60-second reconnection grace period skips all non-call NS events to avoid vibration storms
+- New events proceed after reconnect. The missed-call redelivery filter applies to Apple's Phone app only.
 - **Never use `setNotificationSilent()`** — it kills heads-up overlays on Wear OS (sole exception: the call-in-progress ongoing notification)
 
 ## Notification Channels

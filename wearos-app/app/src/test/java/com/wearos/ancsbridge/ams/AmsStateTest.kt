@@ -3,6 +3,7 @@ package com.wearos.ancsbridge.ams
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class AmsStateTest {
@@ -60,5 +61,23 @@ class AmsStateTest {
 
         assertEquals(state, state.withEntityUpdate(AmsConstants.ENTITY_QUEUE, 0, "3", 0))
         assertEquals(state, state.withEntityUpdate(AmsConstants.ENTITY_TRACK, 99, "x", 0))
+    }
+
+    @Test
+    fun `playback commands use the most specific advertised support`() {
+        val state = AmsState(supportedCommands = setOf(AmsConstants.CMD_TOGGLE_PLAY_PAUSE, AmsConstants.CMD_PLAY))
+        assertEquals(AmsConstants.CMD_PLAY, state.playbackCommand(true))
+        assertNull(state.playbackCommand(false))
+        assertEquals(AmsConstants.CMD_TOGGLE_PLAY_PAUSE, state.copy(playbackState = AmsConstants.PLAYBACK_PLAYING).playbackCommand(false))
+        assertNull(AmsState(supportedCommands = setOf(AmsConstants.CMD_NEXT_TRACK)).playbackCommand(true))
+    }
+
+    @Test
+    fun `invalid volume and nonfinite playback numbers do not leak into Media3`() {
+        val state = AmsState(volume = .5f).withEntityUpdate(AmsConstants.ENTITY_PLAYER, AmsConstants.PLAYER_ATTR_VOLUME, "NaN", 1)
+            .withEntityUpdate(AmsConstants.ENTITY_PLAYER, AmsConstants.PLAYER_ATTR_PLAYBACK_INFO, "1,Infinity,-2", 1)
+        assertEquals(.5f, state.volume, 0f)
+        assertEquals(0f, state.playbackRate, 0f)
+        assertEquals(0f, state.elapsedSec, 0f)
     }
 }

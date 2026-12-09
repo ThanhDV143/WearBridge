@@ -64,6 +64,7 @@ class ActiveCallActivity : ComponentActivity() {
 
         val callerName = intent.getStringExtra(EXTRA_CALLER_NAME).orEmpty()
         val notificationUid = intent.getLongExtra(EXTRA_NOTIFICATION_UID, -1)
+        val session = intent.getStringExtra(NotificationActionReceiver.EXTRA_SESSION)
         val endLabel = intent.getStringExtra(EXTRA_END_LABEL)?.takeIf { it.isNotBlank() }
 
         registerReceiver(
@@ -83,6 +84,7 @@ class ActiveCallActivity : ComponentActivity() {
                                 Intent(this, AncsService::class.java).apply {
                                     action = AncsService.ACTION_PERFORM_NOTIFICATION_ACTION
                                     putExtra(NotificationActionReceiver.EXTRA_NOTIFICATION_UID, notificationUid)
+                                    putExtra(NotificationActionReceiver.EXTRA_SESSION, session)
                                     putExtra(AncsService.EXTRA_ACTION_ID, AncsConstants.ACTION_NEGATIVE)
                                 }
                             )

@@ -25,7 +25,7 @@ class GattCallback(
     private val onDescriptorWritten: (BluetoothGattDescriptor, Int) -> Unit,
     private val onCharacteristicWritten: (BluetoothGattCharacteristic, Int) -> Unit,
     private val onMtuChanged: (Int, Int) -> Unit,
-    private val onCharacteristicReadCallback: ((BluetoothGattCharacteristic, ByteArray) -> Unit)? = null,
+    private val onCharacteristicReadCallback: ((BluetoothGattCharacteristic, ByteArray?) -> Unit)? = null,
     private val onCallStateChanged: ((ByteArray) -> Unit)? = null,
     /** Returns true if the characteristic was handled. */
     private val onOtherCharacteristicChanged: ((UUID, ByteArray) -> Boolean)? = null
@@ -40,11 +40,9 @@ class GattCallback(
         Log.d(TAG, "Connection state changed: status=$status newState=$newState")
         when (newState) {
             BluetoothProfile.STATE_CONNECTED -> {
-                Log.i(TAG, "Connected to ${gatt.device.address}")
                 onConnected(gatt)
             }
             BluetoothProfile.STATE_DISCONNECTED -> {
-                Log.i(TAG, "Disconnected from ${gatt.device.address} status=$status")
                 onDisconnected(gatt, status)
             }
         }
@@ -53,11 +51,6 @@ class GattCallback(
     override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
         if (!isCurrent(gatt)) return
         Log.d(TAG, "Services discovered: status=$status count=${gatt.services.size}")
-        if (status == BluetoothGatt.GATT_SUCCESS) {
-            gatt.services.forEach { service ->
-                Log.d(TAG, "  Service: ${service.uuid}")
-            }
-        }
         onServicesDiscoveredCallback(gatt, status)
     }
 
@@ -125,10 +118,8 @@ class GattCallback(
         status: Int
     ) {
         if (!isCurrent(gatt)) return
-        if (status == BluetoothGatt.GATT_SUCCESS) {
-            Log.d(TAG, "Characteristic read: ${characteristic.uuid} (${value.size} bytes)")
-            onCharacteristicReadCallback?.invoke(characteristic, value)
-        }
+        Log.d(TAG, "Characteristic read: ${characteristic.uuid} status=$status")
+        onCharacteristicReadCallback?.invoke(characteristic, value.takeIf { status == BluetoothGatt.GATT_SUCCESS })
     }
 
     override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {

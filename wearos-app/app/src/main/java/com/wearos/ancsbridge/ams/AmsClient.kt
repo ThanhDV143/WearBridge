@@ -6,8 +6,9 @@ import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothStatusCodes
 import android.os.SystemClock
 import android.util.Log
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -36,6 +37,13 @@ data class AmsState(
     val supportedCommands: Set<Int> = emptySet()
 ) {
     val isPlaying: Boolean get() = playbackState == AmsConstants.PLAYBACK_PLAYING
+
+    fun playbackCommand(play: Boolean): Int? {
+        if (isPlaying == play) return null
+        val command = if (play) AmsConstants.CMD_PLAY else AmsConstants.CMD_PAUSE
+        return command.takeIf { it in supportedCommands }
+            ?: AmsConstants.CMD_TOGGLE_PLAY_PAUSE.takeIf { it in supportedCommands }
+    }
 }
 
 /**
@@ -48,6 +56,8 @@ data class AmsState(
 @SuppressLint("MissingPermission")
 class AmsClient(
     private val scope: CoroutineScope,
+    private val operationLock: Mutex,
+    private val loadAttribute: suspend (BluetoothGatt, ByteArray) -> String?,
     private val gattProvider: () -> BluetoothGatt?
 ) {
     companion object {
@@ -63,10 +73,12 @@ class AmsClient(
     private var remoteCommandChar: BluetoothGattCharacteristic? = null
     private var entityUpdateChar: BluetoothGattCharacteristic? = null
 
-    // Only one GATT operation may be outstanding. Serialize AMS writes and back off
-    // when another operation on the shared link is busy.
-    private val writeMutex = Mutex()
-    private val writeResults = Channel<Int>(Channel.CONFLATED)
+    private var pendingWrite: Pair<BluetoothGattCharacteristic, CompletableDeferred<Int>>? = null
+    private val timedOutWrites = mutableSetOf<BluetoothGattCharacteristic>()
+    private val textRevisions = mutableMapOf<Pair<Int, Int>, Long>()
+    private val pendingText = LinkedHashMap<Pair<Int, Int>, Long>()
+    private var nextRevision = 0L
+    private var textJob: Job? = null
 
     /**
      * Look up the AMS characteristics after service discovery.
@@ -123,17 +135,19 @@ class AmsClient(
     }
 
     fun onCharacteristicWritten(characteristic: BluetoothGattCharacteristic, status: Int) {
-        if (characteristic === remoteCommandChar || characteristic === entityUpdateChar) {
-            writeResults.trySend(status)
+        pendingWrite?.let { (expected, result) ->
+            if (characteristic === expected) result.complete(status)
         }
     }
 
     fun sendCommand(command: Int) {
+        if (command !in _state.value?.supportedCommands.orEmpty()) return
         val char = remoteCommandChar ?: run {
             Log.w(TAG, "sendCommand($command): AMS not available")
             return
         }
         scope.launch {
+            if (command !in _state.value?.supportedCommands.orEmpty()) return@launch
             val ok = write(char, byteArrayOf(command.toByte()))
             Log.i(TAG, "Remote command $command sent=$ok")
         }
@@ -143,7 +157,12 @@ class AmsClient(
     fun reset() {
         remoteCommandChar = null
         entityUpdateChar = null
-        writeResults.trySend(BluetoothGatt.GATT_FAILURE)
+        pendingWrite?.second?.complete(BluetoothGatt.GATT_FAILURE)
+        timedOutWrites.clear()
+        textRevisions.clear()
+        pendingText.clear()
+        textJob?.cancel()
+        textJob = null
         _state.value = null
     }
 
@@ -154,25 +173,56 @@ class AmsClient(
         val value = String(data, 3, data.size - 3, Charsets.UTF_8)
         val now = SystemClock.elapsedRealtime()
         _state.update { current -> (current ?: AmsState()).withEntityUpdate(entity, attribute, value, now) }
+        val isText = (entity == AmsConstants.ENTITY_TRACK && attribute in 0..2) ||
+            (entity == AmsConstants.ENTITY_PLAYER && attribute == AmsConstants.PLAYER_ATTR_NAME)
+        if (!isText) return
+        val pair = entity to attribute
+        val revision = ++nextRevision
+        textRevisions[pair] = revision
+        pendingText.remove(pair)
+        if (data[2].toInt() and AmsConstants.ENTITY_UPDATE_TRUNCATED == 0) return
+        val link = gattProvider() ?: return
+        pendingText[pair] = revision
+        if (textJob?.isActive == true) return
+        textJob = scope.launch {
+            while (gattProvider() === link && pendingText.isNotEmpty()) {
+                val (key, expected) = pendingText.entries.first()
+                pendingText.remove(key)
+                val full = loadAttribute(link, byteArrayOf(key.first.toByte(), key.second.toByte())) ?: continue
+                if (gattProvider() === link && textRevisions[key] == expected) {
+                    _state.update { it?.withEntityUpdate(key.first, key.second, full, SystemClock.elapsedRealtime()) }
+                }
+            }
+        }
     }
 
     private suspend fun write(characteristic: BluetoothGattCharacteristic, value: ByteArray): Boolean =
-        writeMutex.withLock {
+        operationLock.withLock {
             repeat(WRITE_ATTEMPTS) { attempt ->
                 if (characteristic !== remoteCommandChar && characteristic !== entityUpdateChar) return@withLock false
-                val gatt = gattProvider() ?: return@withLock false
-                writeResults.tryReceive() // drop a stale result from a timed-out write
-                val rc = gatt.writeCharacteristic(
-                    characteristic, value, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                )
-                if (rc == BluetoothStatusCodes.SUCCESS) {
-                    val status = withTimeoutOrNull(WRITE_TIMEOUT_MS) { writeResults.receive() }
-                    if (status != BluetoothGatt.GATT_SUCCESS) {
-                        Log.w(TAG, "Write to ${characteristic.uuid} failed: status=$status")
-                    }
-                    return@withLock status == BluetoothGatt.GATT_SUCCESS
+                if (characteristic === remoteCommandChar && (value[0].toInt() and 0xff) !in _state.value?.supportedCommands.orEmpty()) {
+                    return@withLock false
                 }
-                if (rc != BluetoothStatusCodes.ERROR_GATT_WRITE_REQUEST_BUSY) return@withLock false
+                val gatt = gattProvider() ?: return@withLock false
+                if (characteristic in timedOutWrites) return@withLock false
+                val result = CompletableDeferred<Int>()
+                pendingWrite = characteristic to result
+                try {
+                    val rc = gatt.writeCharacteristic(
+                        characteristic, value, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                    )
+                    if (rc == BluetoothStatusCodes.SUCCESS) {
+                        val status = withTimeoutOrNull(WRITE_TIMEOUT_MS) { result.await() }
+                        if (status == null && gatt === gattProvider()) timedOutWrites.add(characteristic)
+                        if (status != BluetoothGatt.GATT_SUCCESS) {
+                            Log.w(TAG, "Write to ${characteristic.uuid} failed: status=$status")
+                        }
+                        return@withLock status == BluetoothGatt.GATT_SUCCESS
+                    }
+                    if (rc != BluetoothStatusCodes.ERROR_GATT_WRITE_REQUEST_BUSY) return@withLock false
+                } finally {
+                    pendingWrite = null
+                }
                 if (attempt < WRITE_ATTEMPTS - 1) delay(150L * (attempt + 1))
             }
             Log.w(TAG, "Write to ${characteristic.uuid} gave up after $WRITE_ATTEMPTS attempts")
@@ -190,19 +240,19 @@ internal fun AmsState.withEntityUpdate(entity: Int, attribute: Int, value: Strin
             AmsConstants.TRACK_ATTR_ARTIST -> copy(artist = value)
             AmsConstants.TRACK_ATTR_ALBUM -> copy(album = value)
             AmsConstants.TRACK_ATTR_TITLE -> copy(title = value)
-            AmsConstants.TRACK_ATTR_DURATION -> copy(durationSec = value.toFloatOrNull() ?: 0f)
+            AmsConstants.TRACK_ATTR_DURATION -> copy(durationSec = value.toFloatOrNull()?.takeIf { it.isFinite() && it >= 0f } ?: 0f)
             else -> this
         }
         AmsConstants.ENTITY_PLAYER -> when (attribute) {
             AmsConstants.PLAYER_ATTR_NAME -> copy(playerName = value)
-            AmsConstants.PLAYER_ATTR_VOLUME -> copy(volume = value.toFloatOrNull() ?: volume)
+            AmsConstants.PLAYER_ATTR_VOLUME -> copy(volume = value.toFloatOrNull()?.takeIf { it in 0f..1f } ?: volume)
             AmsConstants.PLAYER_ATTR_PLAYBACK_INFO -> {
                 // "PlaybackState,PlaybackRate,ElapsedTime"; any field may be empty
                 val parts = value.split(',')
                 copy(
-                    playbackState = parts.getOrNull(0)?.toIntOrNull() ?: AmsConstants.PLAYBACK_PAUSED,
-                    playbackRate = parts.getOrNull(1)?.toFloatOrNull() ?: 0f,
-                    elapsedSec = parts.getOrNull(2)?.toFloatOrNull() ?: 0f,
+                    playbackState = parts.getOrNull(0)?.toIntOrNull()?.takeIf { it in 0..3 } ?: AmsConstants.PLAYBACK_PAUSED,
+                    playbackRate = parts.getOrNull(1)?.toFloatOrNull()?.takeIf(Float::isFinite) ?: 0f,
+                    elapsedSec = parts.getOrNull(2)?.toFloatOrNull()?.takeIf { it.isFinite() && it >= 0f } ?: 0f,
                     elapsedAt = now
                 )
             }

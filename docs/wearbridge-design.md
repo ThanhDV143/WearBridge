@@ -1,5 +1,7 @@
 # Thiết kế WearBridge cho Galaxy Watch6 Classic LTE và iPhone
 
+Tài liệu này ghi lại thiết kế và các thử nghiệm ở baseline. Ưu tiên hiện tại và kết quả triển khai nằm trong [trạng thái no-companion](no-companion/STATUS.md).
+
 WearBridge đưa thông báo và cuộc gọi từ iPhone lên Galaxy Watch để người dùng đọc, phản hồi và xử lý ngay trên cổ tay. Bản đầu tiên tập trung vào thông báo ổn định. Đàm thoại qua đồng hồ và trả lời tin nhắn được đưa vào sản phẩm theo kết quả kiểm chứng của từng kênh.
 
 ## Thiết bị và phạm vi

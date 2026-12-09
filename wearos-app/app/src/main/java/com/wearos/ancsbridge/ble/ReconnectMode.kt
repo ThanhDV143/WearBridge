@@ -19,8 +19,9 @@ enum class ReconnectMode {
     ADVERTISE;
 
     companion object {
-        private const val PREFS_NAME = "wearbridge"
-        private const val KEY = "reconnect_mode"
+        internal const val PREFS_NAME = "wearbridge"
+        internal const val KEY = "reconnect_mode"
+        private const val PAUSED = "reconnect_paused"
 
         fun get(context: Context): ReconnectMode =
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -31,9 +32,12 @@ enum class ReconnectMode {
         internal fun fromStored(name: String?): ReconnectMode =
             entries.firstOrNull { it.name == name } ?: AUTO_CONNECT
 
-        fun set(context: Context, mode: ReconnectMode) {
+        fun isPaused(context: Context): Boolean =
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getBoolean(PAUSED, false)
+
+        fun setPaused(context: Context, paused: Boolean) {
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit().putString(KEY, mode.name).apply()
+                .edit().putBoolean(PAUSED, paused).apply()
         }
     }
 }

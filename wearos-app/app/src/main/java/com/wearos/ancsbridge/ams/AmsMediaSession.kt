@@ -96,7 +96,7 @@ class AmsMediaSession(
             customCommand: SessionCommand,
             args: Bundle
         ): ListenableFuture<SessionResult> {
-            val extra = extraActions.firstOrNull { it.action == customCommand.customAction }
+            val extra = offeredActions.firstOrNull { it.action == customCommand.customAction }
                 ?: return Futures.immediateFuture(SessionResult(SessionResult.RESULT_ERROR_NOT_SUPPORTED))
             Log.i(TAG, "Custom action ${extra.action} -> AMS command ${extra.amsCommand}")
             sendCommand(extra.amsCommand)
@@ -143,6 +143,7 @@ class AmsMediaSession(
             .setSmallIcon(R.drawable.ic_music)
             .setContentTitle(content.title)
             .setContentText(content.text)
+            .setSubText(context.getString(R.string.iphone_media))
             .setStyle(Notification.MediaStyle().setMediaSession(session.platformToken))
             .setCategory(Notification.CATEGORY_TRANSPORT)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
@@ -218,18 +219,18 @@ class AmsMediaSession(
             return State.Builder()
                 .setAvailableCommands(
                     Player.Commands.Builder().addAll(
-                        Player.COMMAND_PLAY_PAUSE,
-                        Player.COMMAND_SEEK_TO_NEXT,
-                        Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
-                        Player.COMMAND_SEEK_TO_PREVIOUS,
-                        Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
                         Player.COMMAND_GET_CURRENT_MEDIA_ITEM,
                         Player.COMMAND_GET_TIMELINE,
                         Player.COMMAND_GET_METADATA,
-                        Player.COMMAND_GET_DEVICE_VOLUME,
-                        Player.COMMAND_SET_DEVICE_VOLUME_WITH_FLAGS,
-                        Player.COMMAND_ADJUST_DEVICE_VOLUME_WITH_FLAGS
-                    ).build()
+                        Player.COMMAND_GET_DEVICE_VOLUME
+                    ).apply {
+                        if (ams.playbackCommand(!ams.isPlaying) != null) add(Player.COMMAND_PLAY_PAUSE)
+                        if (AmsConstants.CMD_NEXT_TRACK in ams.supportedCommands) addAll(Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+                        if (AmsConstants.CMD_PREVIOUS_TRACK in ams.supportedCommands) addAll(Player.COMMAND_SEEK_TO_PREVIOUS, Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+                        if (ams.volume in 0f..1f && ams.supportedCommands.containsAll(listOf(AmsConstants.CMD_VOLUME_UP, AmsConstants.CMD_VOLUME_DOWN))) {
+                            addAll(Player.COMMAND_SET_DEVICE_VOLUME_WITH_FLAGS, Player.COMMAND_ADJUST_DEVICE_VOLUME_WITH_FLAGS)
+                        }
+                    }.build()
                 )
                 .setPlaylist(playlist)
                 .setCurrentMediaItemIndex(INDEX_CURRENT)
@@ -250,7 +251,8 @@ class AmsMediaSession(
         }
 
         override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {
-            sendCommand(if (playWhenReady) AmsConstants.CMD_PLAY else AmsConstants.CMD_PAUSE)
+            val command = ams.playbackCommand(playWhenReady) ?: return Futures.immediateVoidFuture()
+            sendCommand(command)
             pendingPlayWhenReady = playWhenReady
             pendingPlayAt = SystemClock.elapsedRealtime()
             return Futures.immediateVoidFuture()

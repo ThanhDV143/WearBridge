@@ -1,6 +1,5 @@
 package com.wearos.ancsbridge.ui
 
-import android.app.KeyguardManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -31,7 +30,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.wear.compose.foundation.lazy.ScalingLazyColumn
 import androidx.wear.compose.foundation.lazy.items
 import androidx.wear.compose.material3.Button
@@ -43,8 +41,6 @@ import com.wearos.ancsbridge.R
 import com.wearos.ancsbridge.ancs.AncsService
 import com.wearos.ancsbridge.ancs.NotificationActionReceiver
 import com.wearos.ancsbridge.ble.AncsConstants
-import com.wearos.ancsbridge.phone.IPhoneInCallService
-import com.wearos.ancsbridge.phone.PhoneFeaturesActivity
 import com.wearos.ancsbridge.ui.theme.AncsBridgeTheme
 
 /**
@@ -80,6 +76,7 @@ class IncomingCallActivity : ComponentActivity() {
     }
 
     private var notificationUid: Long = -1
+    private var session: String? = null
     private var showingReplies = mutableStateOf(false)
     private var callerNameState = mutableStateOf("Unknown Caller")
     private var appNameState = mutableStateOf("Phone")
@@ -101,7 +98,9 @@ class IncomingCallActivity : ComponentActivity() {
                     handler.postDelayed({ finish() }, ACTIVE_CALL_DISMISS_MS)
                 }
                 ACTION_CALLER_NAME_UPDATED -> {
-                    if (notificationUid == intent.getLongExtra(EXTRA_NOTIFICATION_UID, -1)) updateCallDetails(intent)
+                    if (notificationUid == intent.getLongExtra(EXTRA_NOTIFICATION_UID, -1) &&
+                        session == intent.getStringExtra(NotificationActionReceiver.EXTRA_SESSION)
+                    ) updateCallDetails(intent)
                 }
             }
         }
@@ -113,10 +112,6 @@ class IncomingCallActivity : ComponentActivity() {
         // Show over lock screen and turn screen on
         setShowWhenLocked(true)
         setTurnScreenOn(true)
-
-        // Dismiss the keyguard so the call screen is interactive
-        val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
-        keyguardManager.requestDismissKeyguard(this, null)
 
         // Keep screen on while call screen is showing
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -139,7 +134,6 @@ class IncomingCallActivity : ComponentActivity() {
                 val callerName by callerNameState
                 val answeredOnPhone by callAnsweredOnPhone
                 val appName by appNameState
-                val iphoneCalls by IPhoneInCallService.iphoneCalls.collectAsStateWithLifecycle()
 
                 if (answeredOnPhone) {
                     CallActiveOnPhoneScreen(
@@ -163,10 +157,7 @@ class IncomingCallActivity : ComponentActivity() {
                         appName = appName,
                         onAnswer = if (canAnswer.value) ({ performAction(AncsConstants.ACTION_POSITIVE) }) else null,
                         onDecline = if (canDecline.value) ({ performAction(AncsConstants.ACTION_NEGATIVE) }) else null,
-                        onQuickReply = if (canQuickReply.value) ({ showingReplies.value = true }) else null,
-                        onWatchPhone = if (iphoneCalls.isNotEmpty()) ({
-                            startActivity(PhoneFeaturesActivity.intent(this, PhoneFeaturesActivity.CALLS))
-                        }) else null
+                        onQuickReply = if (canQuickReply.value) ({ showingReplies.value = true }) else null
                     )
                 }
             }
@@ -188,9 +179,11 @@ class IncomingCallActivity : ComponentActivity() {
         callerNameState.value = intent.getStringExtra(EXTRA_CALLER_NAME) ?: "Unknown Caller"
         appNameState.value = intent.getStringExtra(EXTRA_APP_NAME) ?: "Phone"
         notificationUid = intent.getLongExtra(EXTRA_NOTIFICATION_UID, -1)
+        session = intent.getStringExtra(NotificationActionReceiver.EXTRA_SESSION)
         canAnswer.value = intent.getBooleanExtra(EXTRA_CAN_ANSWER, false)
         canDecline.value = intent.getBooleanExtra(EXTRA_CAN_DECLINE, false)
-        canQuickReply.value = intent.getBooleanExtra(EXTRA_CAN_QUICK_REPLY, false)
+        canQuickReply.value = com.wearos.ancsbridge.BuildConfig.LEGACY_COMPANION &&
+            intent.getBooleanExtra(EXTRA_CAN_QUICK_REPLY, false)
     }
 
     override fun onDestroy() {
@@ -206,6 +199,7 @@ class IncomingCallActivity : ComponentActivity() {
         val intent = Intent(this, AncsService::class.java).apply {
             action = AncsService.ACTION_PERFORM_NOTIFICATION_ACTION
             putExtra(NotificationActionReceiver.EXTRA_NOTIFICATION_UID, notificationUid)
+            putExtra(NotificationActionReceiver.EXTRA_SESSION, session)
             putExtra(AncsService.EXTRA_ACTION_ID, actionId)
         }
         startService(intent)
@@ -216,6 +210,7 @@ class IncomingCallActivity : ComponentActivity() {
             action = AncsService.ACTION_SEND_QUICK_REPLY
             putExtra(AncsService.EXTRA_QUICK_REPLY_TEXT, message)
             putExtra(NotificationActionReceiver.EXTRA_NOTIFICATION_UID, notificationUid)
+            putExtra(NotificationActionReceiver.EXTRA_SESSION, session)
             putExtra("caller_name", callerNameState.value)
         }
         startService(intent)
@@ -229,8 +224,7 @@ fun IncomingCallScreen(
     appName: String,
     onAnswer: (() -> Unit)?,
     onDecline: (() -> Unit)?,
-    onQuickReply: (() -> Unit)?,
-    onWatchPhone: (() -> Unit)?
+    onQuickReply: (() -> Unit)?
 ) {
     Column(
         modifier = Modifier
@@ -320,9 +314,6 @@ fun IncomingCallScreen(
                     tint = Color.White
                 )
             }
-        }
-        if (onWatchPhone != null) {
-            Button(onClick = onWatchPhone) { Text("Bluetooth call") }
         }
     }
 }

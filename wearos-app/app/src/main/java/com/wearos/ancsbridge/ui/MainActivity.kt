@@ -8,14 +8,15 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.core.content.ContextCompat
+import com.wearos.ancsbridge.BuildConfig
+import com.wearos.ancsbridge.ble.ReconnectMode
 import com.wearos.ancsbridge.ui.theme.AncsBridgeTheme
 import com.wearos.ancsbridge.viewmodel.MainViewModel
 
 internal val STARTUP_REQUIRED_PERMISSIONS = listOf(
     Manifest.permission.BLUETOOTH_CONNECT,
-    Manifest.permission.BLUETOOTH_SCAN,
     Manifest.permission.POST_NOTIFICATIONS,
-)
+) + if (BuildConfig.LEGACY_COMPANION) listOf(Manifest.permission.BLUETOOTH_SCAN) else emptyList()
 
 class MainActivity : ComponentActivity() {
 
@@ -23,17 +24,18 @@ class MainActivity : ComponentActivity() {
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { results ->
-        if (results.values.all { it }) {
+    ) {
+        if (missingPermissions(STARTUP_REQUIRED_PERMISSIONS).isEmpty()) {
             viewModel.startService()
         }
     }
 
-    private val advertisePermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) viewModel.pairWithoutApp()
-        else viewModel.showPairWithoutAppPermissionDenied()
+    private val pairingPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        if (missingPermissions(STARTUP_REQUIRED_PERMISSIONS + Manifest.permission.BLUETOOTH_ADVERTISE).isEmpty()) {
+            viewModel.pairWithoutApp()
+        } else viewModel.showPairWithoutAppPermissionDenied()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -45,16 +47,15 @@ class MainActivity : ComponentActivity() {
             AncsBridgeTheme {
                 MainScreen(
                     viewModel = viewModel,
-                    onPairWithoutApp = ::requestAdvertisePermissionAndPair
+                    onPairWithoutApp = ::requestAdvertisePermissionAndPair,
+                    onReconnect = ::requestPermissionsAndReconnect
                 )
             }
         }
     }
 
     private fun requestPermissionsIfNeeded() {
-        val needed = STARTUP_REQUIRED_PERMISSIONS.filter {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-        }
+        val needed = missingPermissions(STARTUP_REQUIRED_PERMISSIONS)
 
         if (needed.isEmpty()) {
             viewModel.startService()
@@ -64,14 +65,29 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestAdvertisePermissionAndPair() {
-        if (ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.BLUETOOTH_ADVERTISE
-            ) == PackageManager.PERMISSION_GRANTED
-        ) {
-            viewModel.pairWithoutApp()
-        } else {
-            advertisePermissionLauncher.launch(Manifest.permission.BLUETOOTH_ADVERTISE)
-        }
+        val needed = missingPermissions(STARTUP_REQUIRED_PERMISSIONS + Manifest.permission.BLUETOOTH_ADVERTISE)
+        if (needed.isEmpty()) viewModel.pairWithoutApp()
+        else pairingPermissionLauncher.launch(needed.toTypedArray())
+    }
+
+    private val reconnectPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        if (missingPermissions(reconnectPermissions()).isEmpty()) viewModel.reconnect()
+    }
+
+    private fun requestPermissionsAndReconnect() {
+        val needed = missingPermissions(reconnectPermissions())
+        if (needed.isEmpty()) viewModel.reconnect()
+        else reconnectPermissionLauncher.launch(needed.toTypedArray())
+    }
+
+    private fun reconnectPermissions() =
+        STARTUP_REQUIRED_PERMISSIONS + if (ReconnectMode.get(this) == ReconnectMode.ADVERTISE) {
+            listOf(Manifest.permission.BLUETOOTH_ADVERTISE)
+        } else emptyList()
+
+    private fun missingPermissions(permissions: List<String>) = permissions.filter {
+        ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
     }
 }
